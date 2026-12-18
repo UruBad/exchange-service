@@ -1,4 +1,5 @@
 const REFRESH_MS = 2000;
+const TIMEOUT_MS = 10_000;
 
 const MODES = {
   unavailable: ['Недоступность', 'На любой запрос отвечает «временно недоступна».'],
@@ -42,6 +43,7 @@ async function call(method, path, body) {
     method,
     headers: { 'content-type': 'application/json' },
     body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(TIMEOUT_MS), // the commands after this one are waiting
   });
   const reply = response.status === 204 ? null : await response.json();
   if (!response.ok) throw new Error(reply.message);
@@ -120,7 +122,8 @@ function showMode({ kind, enabled, remaining, params }) {
   const left = remaining === null ? 'до выключения' : `осталось раз: ${remaining}`;
   const wait = params.ms ? `, задержка ${params.ms / 1000} с` : '';
   const used = !enabled && remaining === 0 ? 'Сработал столько раз, сколько просили.' : '';
-  setText(state, enabled ? `Действует: ${left}${wait}` : used);
+  const only = params.title ? `, только для заданий с темой «${params.title}»` : '';
+  setText(state, enabled ? `Действует: ${left}${wait}${only}` : used);
   for (const input of [uses, delay]) if (input) input.readOnly = enabled;
 }
 
@@ -201,11 +204,15 @@ function tell(text, failed = false) {
   byId('told').classList.toggle('failed', failed);
 }
 
-let busy = false;
-/** One at a time. The buttons stay enabled: a disabled one would lose the focus. */
-async function command(run, done) {
-  if (busy) return;
-  busy = true;
+let last = Promise.resolve();
+/**
+ * One at a time, in the order of the clicks: none is lost, and the last one decides. The buttons
+ * stay enabled: a disabled one would lose the focus.
+ */
+function command(run, done) {
+  last = last.then(() => perform(run, done));
+}
+async function perform(run, done) {
   try {
     await run();
     tell(done);
@@ -214,7 +221,6 @@ async function command(run, done) {
   }
   showing = started; // a refresh that began before the command knows nothing of it
   await refresh();
-  busy = false;
 }
 
 for (const button of document.querySelectorAll('[data-scenario]')) {

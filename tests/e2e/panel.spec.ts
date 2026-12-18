@@ -63,6 +63,38 @@ test('режим: включить на три раза, увидеть оста
   await expect(panel.getByRole('switch', { checked: true })).toHaveCount(0);
 });
 
+test('режим для одной темы: ограничение видно', async ({ panel, stack }) => {
+  await emulatorOf(stack).turnOn('drop_event', 2, { title: '<b>Чужая</b> тема' });
+  await expect(mode(panel, 'Потеря события')).toContainText(
+    'осталось раз: 2, только для заданий с темой «<b>Чужая</b> тема»',
+  );
+  await emulatorOf(stack).turnOn('drop_event', 2);
+  await expect(mode(panel, 'Потеря события')).toContainText('осталось раз: 2');
+  await expect(mode(panel, 'Потеря события')).not.toContainText('только для');
+});
+
+test('нажатия во время команды не пропадают, «Выключить все сбои» действует всегда', async ({
+  panel,
+}) => {
+  // the emulator is slow to answer, so every next click comes while a command is under way
+  await panel.route('**/control/failure-modes/**', async (route) => {
+    await new Promise((ok) => setTimeout(ok, 700));
+    await route.continue();
+  });
+  await toggle(panel, 'Потеря события').click();
+  await toggle(panel, 'Повтор события').click();
+  await expect(toggle(panel, 'Потеря события')).toBeChecked();
+  await expect(toggle(panel, 'Повтор события')).toBeChecked();
+
+  await toggle(panel, 'Неразборчивый ответ').click();
+  await toggle(panel, 'Неразборчивое событие').click();
+  await panel.getByRole('button', { name: 'Выключить все сбои' }).click();
+  await expect(told(panel)).toHaveText('Все сбои выключены.');
+  await expect(panel.getByRole('switch', { checked: true })).toHaveCount(0);
+  await panel.waitForTimeout(1500); // nothing is left to come after it
+  await expect(panel.getByRole('switch', { checked: true })).toHaveCount(0);
+});
+
 test('два исполнения одного задания отмечены словом', async ({ panel, create, stack }) => {
   const honest = await create('Честное');
   const doubled = await create('Двойное');

@@ -10,6 +10,7 @@ import { CONFIG, type Config } from './config.js';
 import { DB_POOL } from './db/health.js';
 import { withTx } from './db/tx.js';
 import { FailureModes } from './failure-modes.js';
+import { isStorable } from './storable.js';
 
 export type Status = 'accepted' | 'running' | 'succeeded' | 'failed';
 export type Payload = { title: string; object_code: string; instructions: string };
@@ -52,9 +53,6 @@ const MAX_ID_LENGTH = 200; // ids are indexed, and PostgreSQL limits the size of
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 500;
 const PAYLOAD_FIELDS = ['title', 'object_code', 'instructions'] as const;
-
-/** PostgreSQL cannot store U+0000, and a lone surrogate would be silently replaced. */
-const isStorable = (text: string) => !text.includes('\0') && !/\p{Surrogate}/u.test(text);
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -155,7 +153,7 @@ export class OperationsService {
          ON CONFLICT (operation_id) DO NOTHING RETURNING *`,
         [request.operationId, request.reference, payload, this.config.executionDelayMs],
       );
-      const slow = rows[0] && (await this.modes.take('slow_execution', tx));
+      const slow = rows[0] && (await this.modes.take('slow_execution', payload.title, tx));
       if (slow) {
         await tx.query(
           `UPDATE operations SET run_after = now() + $2 * interval '1 millisecond'
@@ -190,6 +188,24 @@ export class OperationsService {
       });
     }
     return { created: false, operation: known };
+  }
+
+  /** The title of the operation that a request under /operations names, if it names one. */
+  async titleOf(req: { method: string; path: string; body?: unknown }): Promise<string | null> {
+    if (req.method === 'POST') {
+      const payload = isObject(req.body) ? req.body.payload : undefined;
+      const title = isObject(payload) ? payload.title : undefined;
+      return typeof title === 'string' && isStorable(title) ? title : null;
+    }
+    const id = /^\/([^/]+)\/?$/.exec(req.path)?.[1];
+    if (id === undefined) return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(id);
+    } catch {
+      return null; // the router will refuse it
+    }
+    return (await this.find(decoded))?.payload.title ?? null;
   }
 
   async find(operationId: string): Promise<OperationRow | undefined> {

@@ -3,8 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { createApp } from '../apps/api/src/app.js';
+import { createApp, createWorkerApp } from '../apps/api/src/app.js';
 import { type Client, loginAs, type Reply, readReply } from './support/client.js';
 import { CALLBACK_SECRET, EMULATOR_TOKEN, type Stack, startStack } from './support/stack.js';
 
@@ -13,14 +16,16 @@ type Expected =
   | { public: string } // why it is open without a login
   | {
       roles: Role[];
+      /** The answer to the own role: to the request below, about a record that does not exist. */
+      status: number;
       /** What `:id` names. Only a task has an owner; an operator works with everybody's records. */
       id?: 'task' | 'operation' | 'discrepancy' | 'message';
       body?: object;
     };
 
-const OPERATOR = { roles: ['operator'] } satisfies Expected;
-const INITIATOR = { roles: ['initiator'] } satisfies Expected;
-const ANYBODY = { roles: ['initiator', 'operator'] } satisfies Expected;
+const OPERATOR = { roles: ['operator'], status: 200 } satisfies Expected;
+const INITIATOR = { roles: ['initiator'], status: 200 } satisfies Expected;
+const ANYBODY = { roles: ['initiator', 'operator'], status: 200 } satisfies Expected;
 const COMMAND = { row_version: 1, reason: 'проверка' };
 
 /** T-10. A route of the application that is not here fails the test, and so does a line too many. */
@@ -29,28 +34,49 @@ const MATRIX: Record<string, Expected> = {
   'GET /health/ready': { public: 'Docker спрашивает, готов ли процесс' },
   'POST /api/auth/login': { public: 'вход: сессии ещё нет' },
   'POST /api/integration/events': { public: 'внешняя система: вместо сессии подпись тела' },
-  'POST /api/auth/logout': ANYBODY,
+  'POST /api/auth/logout': { ...ANYBODY, status: 204 },
   'GET /api/me': ANYBODY,
-  'POST /api/tasks': INITIATOR,
+  'POST /api/tasks': { ...INITIATOR, status: 400 },
   'GET /api/tasks': INITIATOR,
-  'GET /api/tasks/:id': { ...INITIATOR, id: 'task' },
+  'GET /api/tasks/:id': { ...INITIATOR, id: 'task', status: 404 },
   'GET /api/report': INITIATOR,
   'GET /api/operator/queue': OPERATOR,
   'GET /api/operator/operations': OPERATOR,
-  'GET /api/operator/operations/:id': { ...OPERATOR, id: 'operation' },
-  'POST /api/operator/operations/retry-batch': OPERATOR,
-  'POST /api/operator/operations/:id/retry': { ...OPERATOR, id: 'operation', body: COMMAND },
-  'POST /api/operator/operations/:id/query-state': { ...OPERATOR, id: 'operation', body: COMMAND },
+  'GET /api/operator/operations/:id': { ...OPERATOR, id: 'operation', status: 404 },
+  'POST /api/operator/operations/retry-batch': { ...OPERATOR, status: 400 },
+  'POST /api/operator/operations/:id/retry': {
+    ...OPERATOR,
+    id: 'operation',
+    status: 404,
+    body: COMMAND,
+  },
+  'POST /api/operator/operations/:id/query-state': {
+    ...OPERATOR,
+    id: 'operation',
+    status: 404,
+    body: COMMAND,
+  },
   'POST /api/operator/operations/:id/release': {
     ...OPERATOR,
     id: 'operation',
+    status: 404,
     body: { ...COMMAND, seen_discrepancies: [] },
   },
-  'POST /api/operator/operations/:id/return': { ...OPERATOR, id: 'operation', body: COMMAND },
-  'POST /api/operator/discrepancies/:id/close': { ...OPERATOR, id: 'discrepancy', body: COMMAND },
-  'GET /api/operator/inbox/:id': { ...OPERATOR, id: 'message' },
-  'POST /api/operator/inbox/:id/close': { ...OPERATOR, id: 'message', body: COMMAND },
-  'POST /api/operator/reconciliation/runs': OPERATOR,
+  'POST /api/operator/operations/:id/return': {
+    ...OPERATOR,
+    id: 'operation',
+    status: 404,
+    body: COMMAND,
+  },
+  'POST /api/operator/discrepancies/:id/close': {
+    ...OPERATOR,
+    id: 'discrepancy',
+    status: 404,
+    body: COMMAND,
+  },
+  'GET /api/operator/inbox/:id': { ...OPERATOR, id: 'message', status: 404 },
+  'POST /api/operator/inbox/:id/close': { ...OPERATOR, id: 'message', status: 404, body: COMMAND },
+  'POST /api/operator/reconciliation/runs': { ...OPERATOR, status: 202 },
   'GET /api/operator/reconciliation/runs': OPERATOR,
   'GET /api/operator/discrepancies': OPERATOR,
   'GET /api/operator/metrics': OPERATOR,
@@ -81,6 +107,7 @@ beforeAll(async () => {
     EMULATOR_URL: 'http://127.0.0.1:9',
     EMULATOR_TOKEN,
     CALLBACK_SECRET,
+    SCHEDULES: 'off',
   });
   app = await createApp({ webDir });
   await app.listen(0, '127.0.0.1');
@@ -138,14 +165,39 @@ type Layer = {
   name: string;
   route?: { path: string; methods?: Record<string, boolean> };
 };
-const layers = () =>
-  (app.getHttpAdapter().getInstance() as { router: { stack: Layer[] } }).router.stack;
+const layers = (of: Pick<typeof app, 'getHttpAdapter'> = app) =>
+  (of.getHttpAdapter().getInstance() as { router: { stack: Layer[] } }).router.stack;
+const routesOf = (of?: Pick<typeof app, 'getHttpAdapter'>) =>
+  layers(of).flatMap(({ route }) =>
+    route ? Object.keys(route.methods ?? {}).map((m) => `${m.toUpperCase()} ${route.path}`) : [],
+  );
+const withoutRoute = (of?: Pick<typeof app, 'getHttpAdapter'>) =>
+  layers(of)
+    .flatMap(({ name, route }) => (route ? [] : [name]))
+    .sort();
+
+/** /operations/:id also matches /operations/retry-batch. */
+const readable = (path: string) =>
+  `GET ${path}` in MATRIX || path === '/api/operator/operations/retry-batch';
+
+/** What Nest itself puts into an application without code of ours: it has no names for these. */
+@Module({})
+class Empty {}
+async function ofNest(prepare: (bare: NestExpressApplication) => void) {
+  const bare = await NestFactory.create<NestExpressApplication>(Empty, {
+    logger: false,
+    bodyParser: false,
+  });
+  prepare(bare);
+  await bare.init();
+  const names = withoutRoute(bare);
+  await bare.close();
+  return names;
+}
 
 describe('T-10: кто что может', () => {
   test('у каждого маршрута приложения есть строка в таблице, и наоборот', () => {
-    const found = layers().flatMap(({ route }) =>
-      route ? Object.keys(route.methods ?? {}).map((m) => `${m.toUpperCase()} ${route.path}`) : [],
-    );
+    const found = routesOf();
     expect(found.length).toBeGreaterThan(20);
     expect(found.sort()).toEqual(Object.keys(MATRIX).sort());
     for (const { path, expected, name } of routes) {
@@ -155,22 +207,29 @@ describe('T-10: кто что может', () => {
   });
 
   /** They answer without a route, so nothing above would notice a new one. */
-  test('обработчиков без маршрута ровно столько, сколько известно', () => {
-    const nest = '<anonymous>';
-    expect(layers().flatMap(({ name, route }) => (route ? [] : [name]))).toEqual([
-      nest, // its hook for answers
-      'securityHeaders',
-      'rawParser',
-      'jsonParser',
-      nest, // static files of the web app
-      'screenOfWebApp',
-      nest, // 404
-      nest, // errors
-    ]);
+  test('обработчики без маршрута известны по именам', async () => {
+    const nest = await ofNest((bare) => bare.useStaticAssets(webDir));
+    const own = ['securityHeaders', 'rawParser', 'jsonParser', 'screenOfWebApp'];
+    expect(withoutRoute()).toEqual([...nest, ...own].sort());
+  });
+
+  test('у процесса доставки открыты только проверки здоровья', async () => {
+    const worker = await createWorkerApp();
+    try {
+      await worker.init();
+      expect(routesOf(worker).sort()).toEqual(['GET /health/live', 'GET /health/ready']);
+      const nest = await ofNest((bare) => {
+        bare.useBodyParser('json');
+        bare.useBodyParser('urlencoded');
+      });
+      expect(withoutRoute(worker)).toEqual(nest);
+    } finally {
+      await worker.close();
+    }
   });
 
   test.each(closed)('$name: гость 401, чужая роль 403, своя проходит', async (route) => {
-    const { method, path, roles, id, body } = route;
+    const { method, path, roles, status, id, body } = route;
     const at = (value: string) => path.replace(':id', value);
     const ids = id ? [existing[id], randomUUID()] : [''];
     const guest = await Promise.all(ids.map((value) => asGuest(method, at(value), body)));
@@ -182,8 +241,7 @@ describe('T-10: кто что может', () => {
       const who = await as(LOGINS[role]);
       if (roles.includes(role)) {
         const reply = await call(who, method, at(randomUUID()), body);
-        expect([401, 403, 415], role).not.toContain(reply.status);
-        if (id) expect(reply.status).toBe(404);
+        expect(reply.status, role).toBe(status);
         continue;
       }
       const refused = [];
@@ -198,8 +256,26 @@ describe('T-10: кто что может', () => {
     }
   });
 
-  test.each(closed)('$name: HEAD и регистр адреса прав не обходят', async ({ method, path }) => {
+  test.each(closed)('$name: HEAD, OPTIONS и регистр адреса прав не обходят', async (route) => {
+    const { method, path, roles, id } = route;
     const address = path.replace(':id', randomUUID());
+    const known = path.replace(':id', id ? existing[id] : '');
+    const stranger = roles.length === 1 ? (roles[0] === 'operator' ? 'boris' : 'olga') : null;
+    if (stranger) {
+      const who = await as(stranger);
+      for (const at of [address, known]) {
+        const head = await who.request('HEAD', at);
+        // only a route that reads answers to HEAD
+        expect(head.status, at).toBe(readable(path) ? 403 : 404);
+        expect(head.body).toBeNull();
+      }
+      for (const at of [address, known]) {
+        const options = answer(await who.request('OPTIONS', at));
+        expect(options.status, at).toBe(404);
+        expect(options).toEqual(answer(await asGuest('OPTIONS', at)));
+        expect(options.body).toMatchObject({ message: `Cannot OPTIONS ${at}` }); // and no more
+      }
+    }
     expect((await asGuest(method, address.toUpperCase())).status).toBe(401);
     expect((await asGuest(method, `${address}/`)).status).toBe(401);
     if (method === 'GET') expect((await asGuest('HEAD', address)).status).toBe(401);

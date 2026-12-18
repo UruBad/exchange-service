@@ -2,6 +2,7 @@ import { BadRequestException, Inject, Injectable, NotFoundException } from '@nes
 import type { Pool, PoolClient } from 'pg';
 import { DB_POOL } from './db/health.js';
 import { withTx } from './db/tx.js';
+import { isStorable } from './storable.js';
 
 export const KINDS = [
   'unavailable',
@@ -17,15 +18,17 @@ export const KINDS = [
 ] as const;
 export type Kind = (typeof KINDS)[number];
 const HOUR_MS = 3_600_000;
-/** Kinds that wait need `ms`, up to this much; the others take no parameters. */
+/** Kinds that wait need `ms`, up to this much. */
 const MAX_MS: Partial<Record<Kind, number>> = {
   delay_event: HOUR_MS,
   hold_response: HOUR_MS,
   slow_execution: 30 * 24 * HOUR_MS, // an order that stays unfinished for a whole demonstration
 };
 const MAX_REMAINING = 1_000_000;
+const MAX_TITLE = 200;
 
-type Params = { ms?: number };
+/** With `title` the mode affects, and is used up by, only operations with exactly that title. */
+type Params = { ms?: number; title?: string };
 /** `remaining`: how many more requests, events or operations it affects; null: until turned off. */
 export type Mode = { kind: Kind; enabled: boolean; remaining: number | null; params: Params };
 
@@ -33,6 +36,12 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const isInteger = (value: unknown, min: number, max: number): value is number =>
   Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
+
+const isTitle = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  value.trim() !== '' &&
+  [...value].length <= MAX_TITLE &&
+  isStorable(value);
 
 function parseMode(kindName: string, body: unknown): Mode {
   const invalid = (message: string) => new BadRequestException({ code: 'INVALID_MODE', message });
@@ -46,12 +55,15 @@ function parseMode(kindName: string, body: unknown): Mode {
     throw invalid(`remaining: нужно целое число от 1 до ${MAX_REMAINING} или null`);
   }
   const maxMs = MAX_MS[kind];
-  const allowed = maxMs ? ['ms'] : [];
+  const allowed = maxMs ? ['ms', 'title'] : ['title'];
   if (!isObject(params) || Object.keys(params).some((name) => !allowed.includes(name))) {
-    throw invalid(`params: для ${kind} можно задать: ${allowed.join(', ') || 'ничего'}`);
+    throw invalid(`params: для ${kind} можно задать: ${allowed.join(', ')}`);
   }
   if (maxMs && (enabled || 'ms' in params) && !isInteger(params.ms, 1, maxMs)) {
     throw invalid(`params.ms: нужно целое число от 1 до ${maxMs}`);
+  }
+  if ('title' in params && !isTitle(params.title)) {
+    throw invalid(`params.title: нужна непустая строка до ${MAX_TITLE} символов`);
   }
   return { kind, enabled, remaining, params };
 }
@@ -130,26 +142,41 @@ export class FailureModes {
   /**
    * Uses up one unit of the mode; returns its parameters, or null if it is off. One statement,
    * so parallel callers never use more units than there are, and the last unit turns it off.
-   * Inside a transaction the unit comes back with a rollback.
+   * Inside a transaction the unit comes back with a rollback. `title` is that of the operation in
+   * question; null, when there is none, leaves a mode for one title alone.
    */
-  async take(kind: Kind, db: Pool | PoolClient = this.db): Promise<Params | null> {
+  async take(
+    kind: Kind,
+    title: string | null,
+    db: Pool | PoolClient = this.db,
+  ): Promise<Params | null> {
     const { rows } = await db.query<{ params: Params }>(
       `UPDATE failure_modes
        SET remaining = remaining - 1, enabled = remaining IS DISTINCT FROM 1,
            updated_at = clock_timestamp()
-       WHERE kind = $1 AND enabled RETURNING params`,
-      [kind],
+       WHERE kind = $1 AND enabled
+         AND (params ->> 'title' IS NULL OR params ->> 'title' = $2::text)
+       RETURNING params`,
+      [kind, title],
     );
     return rows[0]?.params ?? null;
   }
 }
 
+type Req = { method: string; path: string; body?: unknown };
 type Res = { status(code: number): { json(body: unknown): void } };
 
-/** For everything under /operations. It stands first: a system that is down checks no tokens. */
-export function unavailable(modes: FailureModes) {
-  return (_req: unknown, res: Res, next: (err?: unknown) => void) => {
-    modes.take('unavailable').then((on) => {
+/**
+ * For everything under /operations. Without `titleOf` it stands first: a system that is down checks
+ * no tokens. A mode for one title has to know the request, so it comes after the body parser.
+ */
+export function unavailable(
+  modes: FailureModes,
+  titleOf: (req: Req) => Promise<string | null> = async () => null,
+) {
+  return (req: Req, res: Res, next: (err?: unknown) => void) => {
+    const taken = titleOf(req).then((title) => modes.take('unavailable', title));
+    taken.then((on) => {
       if (!on) return next();
       res.status(503).json({ code: 'UNAVAILABLE', message: 'Сервис временно недоступен' });
     }, next);

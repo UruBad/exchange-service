@@ -1,12 +1,16 @@
 /**
  * Fills the running demonstration with one example of every state, the way people would do it:
  * through the API of the application and the control panel API of the emulator. It is safe to
- * repeat, also after an interrupted run. Node runs this file as it is: npm run demo:seed.
+ * repeat, also after an interrupted run, and other people may work in the stand meanwhile: every
+ * failure is turned on for the title of one example only. Node runs this file as it is: npm run demo:seed.
  */
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-type Mode = { kind: string; remaining: number | null; ms?: number };
+type Params = { ms?: number; title?: string };
+type Mode = { kind: string; enabled: boolean; remaining: number | null; params: Params };
+/** A failure that an example needs; it is always limited to the title of the example. */
+type Failure = { kind: string; remaining: number | null; ms?: number };
 type Content = { title: string; object_code: string; instructions: string };
 /** What an operator sees of an operation; only what is needed here. */
 type Card = {
@@ -17,12 +21,14 @@ type Card = {
   allowed_actions: string[];
   open_discrepancies: string[];
   discrepancies: { kind: string }[];
-  events: { reported: { status: string } | null }[];
   history: { action: string; after: { delivery?: string } | null }[];
+  /** The record of the emulator; undefined until the order has reached it. */
+  external?: { status: string; run_after: string; created_at: string; garbled_events: string[] };
 };
 type Example = {
   state: string;
   content: Content;
+  failure?: Failure;
   /** Its traces stay when the state itself has passed, so a repeated run finds them. */
   reached(card: Card): boolean;
   /** It will never come: the order went out when the failure was not there. */
@@ -35,7 +41,7 @@ type Example = {
 const PASSWORD = 'demo';
 const POLL_MS = 250;
 const TIMEOUT_MS = 180_000;
-const THIRTY_DAYS_MS = 30 * 24 * 3_600_000;
+const HOUR_MS = 3_600_000;
 
 const APP = localAddress('DEMO_APP_URL', 'http://127.0.0.1:3100');
 const EMULATOR = localAddress('DEMO_EMULATOR_URL', 'http://127.0.0.1:3200');
@@ -55,8 +61,15 @@ function localAddress(name: string, fallback: string): string {
 
 // Requests
 
+class Interrupted extends Error {}
+
+/** Aborted by a signal or by the first example that fails; the reason says which. */
 const stopping = new AbortController();
-for (const name of ['SIGINT', 'SIGTERM'] as const) process.on(name, () => stopping.abort());
+for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+  process.on(name, () => stopping.abort(new Interrupted()));
+}
+// a closed terminal takes the output with it, and the failures still have to be turned off
+for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
 
 type Reply = { status: number; body: unknown; cookie: string };
 async function request(method: string, url: string, body?: object, cookie = ''): Promise<Reply> {
@@ -76,46 +89,62 @@ async function request(method: string, url: string, body?: object, cookie = ''):
   };
 }
 
+class Refused extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+  constructor(what: string, { status, body }: Reply) {
+    const { code, message = '' } = (body ?? {}) as { code?: string; message?: string };
+    super(`${what}: ${status} ${message}`);
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function expectOk(method: string, url: string, body?: object, cookie?: string) {
   stopping.signal.throwIfAborted();
   const reply = await request(method, url, body, cookie);
-  if (reply.status < 200 || reply.status > 299) {
-    const { message } = (reply.body ?? {}) as { message?: string };
-    throw new Error(`${method} ${url}: ${reply.status} ${message ?? ''}`);
-  }
+  if (reply.status < 200 || reply.status > 299) throw new Refused(`${method} ${url}`, reply);
   return reply;
 }
 
 async function signIn(login: string) {
   const { cookie } = await expectOk('POST', `${APP}/api/auth/login`, { login, password: PASSWORD });
-  return async <T>(method: string, path: string, body?: object) =>
-    (await expectOk(method, `${APP}/api${path}`, body, cookie)).body as T;
+  const send = (method: string, path: string, body?: object) =>
+    expectOk(method, `${APP}/api${path}`, body, cookie);
+  return Object.assign(
+    async <T>(method: string, path: string, body?: object) =>
+      (await send(method, path, body)).body as T,
+    { send },
+  );
 }
 type User = Awaited<ReturnType<typeof signIn>>;
 let anna: User;
 let olga: User;
-
-const failuresOff = () => expectOk('DELETE', `${CONTROL}/failure-modes`);
-async function failuresOn(modes: Mode[]) {
-  await failuresOff();
-  for (const { kind, remaining, ms } of modes) {
-    const body = { enabled: true, remaining, ...(ms && { params: { ms } }) };
-    await expectOk('PUT', `${CONTROL}/failure-modes/${kind}`, body);
-  }
-}
 
 // Examples
 
 const isFinal = ({ execution }: Card) => execution === 'succeeded' || execution === 'failed';
 const wasDelivery = (card: Card, delivery: string) =>
   card.history.some((h) => h.action === 'delivery_changed' && h.after?.delivery === delivery);
+/** Due much later than usual. The record stays the same when the execution has come. */
+const postponed = ({ external }: Card) =>
+  external !== undefined &&
+  Date.parse(external.run_after) - Date.parse(external.created_at) >= HOUR_MS / 2;
+const SLOW: Failure = { kind: 'slow_execution', remaining: 1, ms: HOUR_MS };
+const DOWN: Failure = { kind: 'unavailable', remaining: null };
 const has = (card: Card, kind: string) => card.discrepancies.some((d) => d.kind === kind);
 
-const command = (card: Card, name: string, body: object = {}) =>
-  olga('POST', `/operator/operations/${card.id}/${name}`, {
-    row_version: card.row_version,
-    ...body,
-  });
+async function command(card: Card, name: string, body: object = {}) {
+  try {
+    await olga('POST', `/operator/operations/${card.id}/${name}`, {
+      row_version: card.row_version,
+      ...body,
+    });
+  } catch (err) {
+    // the record has changed since it was read: it will be read again
+    if (!(err instanceof Refused && err.status === 409)) throw err;
+  }
+}
 /** Only the emulator being away for a while brings the other examples here. */
 const retryIfStuck = async (card: Card) => {
   if (card.delivery === 'needs_help' && card.allowed_actions.includes('retry')) {
@@ -173,8 +202,6 @@ const CONTRADICTION: Example = {
   },
   note: 'внешняя система отозвала результат, расхождение ждёт оператора',
 };
-const reportedFinal = ({ events }: Card) =>
-  events.some(({ reported }) => reported?.status === 'succeeded');
 const QUARANTINED: Example = {
   state: 'Неразобранное сообщение',
   content: {
@@ -182,9 +209,11 @@ const QUARANTINED: Example = {
     object_code: 'OBJ-1009',
     instructions: 'Измерить расход воздуха в трёх точках.',
   },
-  // the broken message names no operation; the outcome came another way, with a reconciliation
-  reached: (card) => isFinal(card) && !reportedFinal(card),
-  missed: (card) => isFinal(card) && reportedFinal(card),
+  failure: { kind: 'malformed_event', remaining: 1 },
+  // the broken message has arrived; the outcome came another way, with a reconciliation
+  reached: (card) => isFinal(card) && card.external?.garbled_events.includes('delivered') === true,
+  missed: ({ external }) =>
+    /succeeded|failed/.test(external?.status ?? '') && external?.garbled_events.length === 0,
   note: 'само задание выполнено, результат принесла сверка, сообщение ждёт в очереди',
 };
 const acceptedWithoutFailure = (card: Card) => card.delivery === 'accepted';
@@ -195,6 +224,7 @@ const NEEDS_HELP: Example = {
     object_code: 'OBJ-1003',
     instructions: 'Сверить показания датчиков с образцовым манометром.',
   },
+  failure: DOWN,
   reached: (card) => wasDelivery(card, 'needs_help'),
   missed: acceptedWithoutFailure,
   act: async () => {},
@@ -207,6 +237,7 @@ const RELEASED: Example = {
     object_code: 'OBJ-1004',
     instructions: 'Промыть линию и взять пробу воды.',
   },
+  failure: DOWN,
   reached: (card) => card.history.some((h) => h.action === 'control_released'),
   missed: acceptedWithoutFailure,
   act: async (card) => {
@@ -224,9 +255,10 @@ const OVERDUE: Example = {
     object_code: 'OBJ-1005',
     instructions: 'Заменить повреждённые листы, проверить водосток.',
   },
-  reached: (card) => has(card, 'result_overdue'),
-  missed: isFinal,
-  note: 'исполнение закончится через 30 дней',
+  failure: SLOW,
+  reached: (card) => postponed(card) && has(card, 'result_overdue'),
+  missed: (card) => card.external !== undefined && (!postponed(card) || isFinal(card)),
+  note: 'исполнение придёт через час после создания; чтобы увидеть снова, включите на панели «Долгое исполнение» и создайте задание',
 };
 const ACCEPTED: Example = {
   state: 'Принято',
@@ -235,8 +267,9 @@ const ACCEPTED: Example = {
     object_code: 'OBJ-1006',
     instructions: 'Установить четыре светильника, проверить датчик движения.',
   },
-  reached: (card) => card.execution === 'running' || has(card, 'result_overdue'),
-  missed: isFinal,
+  failure: SLOW,
+  reached: (card) => postponed(card) && card.delivery === 'accepted',
+  missed: (card) => card.external !== undefined && !postponed(card),
   note: 'держится минуту-полторы, затем сверка отметит, что результат задерживается',
 };
 const WAITS: Example = {
@@ -246,6 +279,7 @@ const WAITS: Example = {
     object_code: 'OBJ-1007',
     instructions: 'Снять показания, сверить с эталоном.',
   },
+  failure: DOWN,
   reached: (card) => wasDelivery(card, 'retry_wait'),
   missed: acceptedWithoutFailure,
   act: async () => {},
@@ -258,6 +292,96 @@ function keyOf(example: Example, number: number): string {
   return hex.slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 }
 
+// Failures
+
+const MODES = `${CONTROL}/failure-modes`;
+const MODE_NAMES: Record<string, string> = {
+  unavailable: 'Недоступность',
+  lose_response_after_execution: 'Потеря ответа после исполнения',
+  duplicate_event: 'Повтор события',
+  delay_event: 'Задержка события',
+  reorder_events: 'Нарушение порядка',
+  drop_event: 'Потеря события',
+  malformed_response: 'Неразборчивый ответ',
+  malformed_event: 'Неразборчивое событие',
+  hold_response: 'Задержка ответа',
+  slow_execution: 'Долгое исполнение',
+};
+const OUR_TITLES = new Set(
+  [NEEDS_HELP, RELEASED, WAITS, OVERDUE, ACCEPTED, QUARANTINED].map((e) => e.content.title),
+);
+const isOurs = ({ params }: Mode) => params.title !== undefined && OUR_TITLES.has(params.title);
+const namesOf = (modes: Iterable<Mode>) =>
+  [...modes].map(({ kind }) => `«${MODE_NAMES[kind] ?? kind}»`).join(', ');
+
+/** What a person had turned on, as it was when the seed took its place. */
+const paused = new Map<string, Mode>();
+
+const readModes = async () => (await expectOk('GET', MODES)).body as Mode[];
+const turnOff = (kind: string) =>
+  expectOk('PUT', `${MODES}/${kind}`, { enabled: false, remaining: null });
+
+/** A failure for every task would spoil the examples; one for another title does not matter. */
+async function pauseOthers() {
+  const modes = (await readModes()).filter((mode) => mode.enabled);
+  for (const mode of modes) {
+    if (!isOurs(mode) && mode.params.title !== undefined) continue;
+    if (!isOurs(mode)) paused.set(mode.kind, mode); // ours is what a killed run has left
+    await turnOff(mode.kind);
+  }
+  if (paused.size > 0) {
+    console.log(
+      `На время заполнения выключены сбои, включённые вручную: ${namesOf(paused.values())}. В конце вернём.`,
+    );
+  }
+}
+
+async function arm({ kind, remaining, ms }: Failure, title: string) {
+  const current = (await readModes()).find((mode) => mode.kind === kind);
+  if (current?.enabled && !isOurs(current)) paused.set(kind, current);
+  const params = { title, ...(ms && { ms }) };
+  await expectOk('PUT', `${MODES}/${kind}`, { enabled: true, remaining, params });
+}
+
+async function disarm({ kind }: Failure) {
+  const current = (await readModes()).find((mode) => mode.kind === kind);
+  if (current && isOurs(current)) await turnOff(kind);
+}
+
+/** Leaves the modes as they were before the run. What a person has turned on since then stays. */
+async function restoreModes() {
+  const send = async (method: string, path = '', body?: object) => {
+    const reply = await request(method, `${MODES}${path}`, body);
+    if (reply.status !== 200) throw new Refused(`${method} ${MODES}${path}`, reply);
+    return reply.body;
+  };
+  for (const mode of (await send('GET')) as Mode[]) {
+    const { enabled, remaining, params } = paused.get(mode.kind) ?? {
+      enabled: false,
+      remaining: null,
+      params: {},
+    };
+    if (isOurs(mode) || (enabled && !mode.enabled)) {
+      await send('PUT', `/${mode.kind}`, { enabled, remaining, params });
+    }
+  }
+}
+
+/** Never gives up at once: failures left on would spoil the demonstration. */
+async function restoreForSure(): Promise<boolean> {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await restoreModes();
+      return true;
+    } catch {
+      await sleep(500); // the emulator may be starting again
+    }
+  }
+  return false;
+}
+
+// Filling
+
 const tasks = new Map<Example, string>();
 
 async function readCard(example: Example, task: string): Promise<Card> {
@@ -268,7 +392,10 @@ async function readCard(example: Example, task: string): Promise<Card> {
   );
   const found = items.find((item) => item.task_id === task);
   if (!found) throw new Error(`Операция задания ${task} не найдена`);
-  return olga<Card>('GET', `/operator/operations/${found.id}`);
+  // the emulator first: what the card says is then at least as new
+  const { body } = await expectOk('GET', `${CONTROL}/operations?reference=${task}`);
+  const card = await olga<Card>('GET', `/operator/operations/${found.id}`);
+  return { ...card, external: (body as Card['external'][])[0] };
 }
 
 async function waitFor(example: Example, until: (card: Card) => boolean): Promise<boolean> {
@@ -279,7 +406,7 @@ async function waitFor(example: Example, until: (card: Card) => boolean): Promis
     if (until(card)) return true;
     if (example.missed?.(card)) return false;
     if (Date.now() > deadline) {
-      throw new Error(`не дождались состояния «${example.state}», задание ${APP}/tasks/${task}`);
+      throw new Error(`не дождались этого состояния, задание ${APP}/tasks/${task}`);
     }
     await (example.act ?? retryIfStuck)(card);
     await sleep(POLL_MS, undefined, { signal: stopping.signal });
@@ -288,54 +415,87 @@ async function waitFor(example: Example, until: (card: Card) => boolean): Promis
 
 /** Creates the example, or finds that of an earlier run, and brings it to its state. */
 async function reach(example: Example, corrects?: Example, until = example.reached) {
-  for (let number = 1; number <= 20; number++) {
-    const { id } = await anna<{ id: string }>('POST', '/tasks', {
-      ...example.content,
-      idempotency_key: keyOf(example, number),
-      confirm_similar: true,
-      ...(corrects && { corrects_task_id: tasks.get(corrects) }),
-    });
-    tasks.set(example, id);
-    if (await waitFor(example, until)) {
-      console.log(`  ${example.state}: «${example.content.title}»`);
-      return;
+  const { content, failure } = example;
+  for (let number = 1; ; number++) {
+    if (failure) await arm(failure, content.title);
+    let reply: Reply;
+    try {
+      reply = await anna.send('POST', '/tasks', {
+        ...content,
+        idempotency_key: keyOf(example, number),
+        confirm_similar: true,
+        ...(corrects && { corrects_task_id: tasks.get(corrects) }),
+      });
+    } catch (err) {
+      if (!corrects || !(err instanceof Refused) || err.code !== 'ALREADY_CORRECTED') throw err;
+      // a person has corrected it already, in a way of their own
+      const original = `/tasks/${tasks.get(corrects)}`;
+      const { corrected_by_task_id: id } = await anna<{ corrected_by_task_id: string }>(
+        'GET',
+        original,
+      );
+      tasks.set(example, id);
+      break;
     }
+    tasks.set(example, (reply.body as { id: string }).id);
+    if (await waitFor(example, until)) break;
+    // an earlier run has left this one; only one new task for each example in a run
+    if (reply.status === 201) throw new Error('сбой на задание не подействовал');
   }
-  throw new Error(`пример «${example.state}» не получился: не включены ли сбои вручную?`);
+  if (failure) await disarm(failure);
+  console.log(`  ${example.state}: «${content.title}»`);
 }
 
-/** The modes are on until every example of the group has got what it needs. */
-async function withFailures(modes: Mode[], work: () => Promise<unknown>) {
-  await failuresOn(modes);
-  await work();
-  await failuresOff();
+/** Says which example an error belongs to. */
+async function named(example: Example, work: Promise<unknown>) {
+  try {
+    await work;
+  } catch (err) {
+    stopping.signal.throwIfAborted(); // the first error counts
+    throw new Error(`пример «${example.state}»: ${err instanceof Error ? err.message : err}`);
+  }
+}
+const make = (example: Example, corrects?: Example, until?: Example['reached']) =>
+  named(example, reach(example, corrects, until));
+
+/** The first error stops all, and nothing is under way any more when it is thrown. */
+async function together(works: Promise<unknown>[]) {
+  const guarded = works.map((work) => work.catch((err) => stopping.abort(err)));
+  await Promise.all(guarded);
+  stopping.signal.throwIfAborted();
 }
 
 async function fill() {
-  await failuresOff();
-  const slow: Mode = { kind: 'slow_execution', remaining: 1, ms: THIRTY_DAYS_MS };
-  const down: Mode = { kind: 'unavailable', remaining: null };
-
+  await pauseOthers();
   // it takes the longest to become late, so it goes first and the others do not wait for it
-  const begun = (card: Card) => card.execution === 'running' || OVERDUE.reached(card);
-  await withFailures([slow], () => reach(OVERDUE, undefined, begun));
-  await Promise.all([SUCCEEDED, FAILED, REJECTED, CONTRADICTION].map((e) => reach(e)));
-  await reach(CORRECTION, REJECTED);
-  await withFailures([{ kind: 'malformed_event', remaining: 1 }], () => reach(QUARANTINED));
-  await withFailures([down], () => Promise.all([reach(NEEDS_HELP), reach(RELEASED)]));
+  await make(OVERDUE, undefined, (card) => postponed(card) && card.delivery === 'accepted');
+  await together([SUCCEEDED, FAILED, REJECTED, CONTRADICTION].map((example) => make(example)));
+  await make(CORRECTION, REJECTED);
+  const unanswered = async () => {
+    await make(NEEDS_HELP); // one by one: a failure is for one title at a time
+    await make(RELEASED);
+  };
+  await together([make(QUARANTINED), unanswered()]);
   console.log('  Ждём, пока сверка заметит просроченный результат (до полутора минут)…');
-  if (!(await waitFor(OVERDUE, OVERDUE.reached))) throw new Error('задание исполнено раньше срока');
+  const late = waitFor(OVERDUE, OVERDUE.reached).then((came) => {
+    if (!came) throw new Error('задание исполнено раньше, чем сверка это заметила');
+  });
+  await named(OVERDUE, late);
 
   // these two do not last, so they are the last ones
-  await withFailures([slow], () => reach(ACCEPTED));
-  await withFailures([down], () => reach(WAITS));
+  await make(ACCEPTED);
+  await make(WAITS);
 }
 
 async function report() {
   console.log('\nЧто получилось. Все задания создала anna:\n');
   for (const [{ state, content, note }, id] of tasks) {
-    const { status } = await anna<{ status: { text: string } }>('GET', `/tasks/${id}`);
-    console.log(`${state}: «${content.title}»${note ? ` (${note})` : ''}`);
+    const { title, status } = await anna<{ title: string; status: { text: string } }>(
+      'GET',
+      `/tasks/${id}`,
+    );
+    const by = title === content.title ? '' : ', это исправление создано вручную';
+    console.log(`${state}: «${title}»${by}${note ? ` (${note})` : ''}`);
     console.log(`  сейчас: ${status.text}`);
     console.log(`  ${APP}/tasks/${id}`);
   }
@@ -346,20 +506,7 @@ async function report() {
   оператор   olga / ${PASSWORD}  очередь проблем: ${APP}/operator
   оператор   oleg / ${PASSWORD}  второй оператор
 Панель сбоев: ${EMULATOR}
-Все сбои выключены. Повторный запуск новых заданий не добавит.`);
-}
-
-/** Never gives up at once: failures left on would spoil the demonstration. */
-async function failuresOffForSure(): Promise<boolean> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      if ((await request('DELETE', `${CONTROL}/failure-modes`)).status === 204) return true;
-    } catch {
-      // the emulator may be starting again
-    }
-    await sleep(500);
-  }
-  return false;
+Повторный запуск новых заданий не добавит.`);
 }
 
 async function main(): Promise<number> {
@@ -377,19 +524,23 @@ async function main(): Promise<number> {
     [anna, olga] = await Promise.all([signIn('anna'), signIn('olga')]);
     console.log('Создаём примеры, это займёт около двух минут:');
     await fill();
+    await report();
   } catch (err) {
-    code = stopping.signal.aborted ? 130 : 1;
+    code = stopping.signal.reason instanceof Interrupted ? 130 : 1;
     console.error(
       code === 130
         ? 'Остановлено. Запуск можно повторить.'
         : `Не получилось: ${err instanceof Error ? err.message : err}. Запуск можно повторить.`,
     );
   }
-  if (!(await failuresOffForSure())) {
-    console.error(`Сбои могли остаться включёнными: выключите их на панели ${EMULATOR}`);
+  const restored = await restoreForSure();
+  if (!restored) {
+    console.error(`Сбои для примеров могли остаться включёнными: проверьте панель ${EMULATOR}`);
+    if (paused.size > 0) console.error(`Включите снова сами: ${namesOf(paused.values())}`);
     return code || 1;
   }
-  if (code === 0) await report();
+  const back = paused.size > 0 ? ` Снова включены ваши: ${namesOf(paused.values())}.` : '';
+  console.log(`Сбои, нужные для примеров, выключены.${back}`);
   return code;
 }
 

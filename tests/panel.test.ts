@@ -134,6 +134,29 @@ describe('кто может переключать', () => {
     expect([200, 204, 404]).toContain(allowed.status); // 404: there is no operation "x"
   });
 
+  test.each([
+    '/control/overview',
+    '/control/operations',
+    '/control/failure-modes',
+    '/',
+    '/panel.js',
+  ])('чтение %s под чужим именем: 403', async (path) => {
+    const { port } = new URL(stack.emulatorUrl);
+    const status = async (host: string) => (await raw('GET', path, { host })).status;
+    for (const host of [
+      `evil.example:${port}`,
+      'evil.example',
+      '127.0.0.1.evil.example',
+      'emulator.evil.example',
+      '192.168.0.5:3200',
+    ]) {
+      expect(await status(host), host).toBe(403);
+    }
+    for (const host of [`127.0.0.1:${port}`, 'LOCALHOST', '[::1]:3200', 'emulator:3200']) {
+      expect(await status(host), host).toBe(200);
+    }
+  });
+
   test('предварительный запрос чужой страницы ничего не разрешает', async () => {
     const { headers } = await raw('OPTIONS', '/control/failure-modes/drop_event', {
       origin: 'http://evil.example',
@@ -239,6 +262,33 @@ describe('готовые сценарии', () => {
 });
 
 describe('состояния, которых сам обмен не даёт', () => {
+  test('/control/operations говорит, отложено ли исполнение и испорчено ли сообщение', async () => {
+    await turnOn('slow_execution', 1, { ms: 60_000, title: 'Отложено' });
+    await turnOn('malformed_event', 1, { title: 'Испорчено' });
+    const [slow, garbled, honest] = [
+      await post({ title: 'Отложено' }),
+      await post({ title: 'Испорчено' }),
+      await post({ title: 'Обычное' }),
+    ];
+    await finished(garbled.operation_id);
+    await finished(honest.operation_id);
+    const seen = async (reference: string) => {
+      const { body } = await command('GET', `/control/operations?reference=${reference}`);
+      const [row, ...others] = body as Record<string, string>[];
+      expect(others).toEqual([]);
+      const wait = Date.parse(row?.run_after ?? '') - Date.parse(row?.created_at ?? '');
+      return [wait, row?.garbled_events];
+    };
+    expect(await seen(slow.reference)).toEqual([60_000, []]);
+    expect(await seen(garbled.reference)).toEqual([
+      0,
+      [expect.stringMatching(/^(pending|delivered)$/)],
+    ]);
+    expect(await seen(honest.reference)).toEqual([0, []]);
+    expect((await command('GET', '/control/operations')).body).toHaveLength(3);
+    expect((await command('GET', '/control/operations?reference=%00')).body).toEqual([]);
+  });
+
   test('slow_execution: принято сейчас, исполнение потом; повтор единицу не тратит', async () => {
     await turnOn('slow_execution', 2, { ms: 2000 });
     const started = performance.now();

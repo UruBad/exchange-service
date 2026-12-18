@@ -410,6 +410,70 @@ describe('сбои запросов', () => {
   });
 });
 
+describe('режим только для операций с одной темой', () => {
+  const titled = (title: string) => {
+    const op = newOperation();
+    return { ...op, payload: { ...op.payload, title } };
+  };
+  const OWN = 'Осмотр «для показа»';
+
+  test('unavailable: 503 только запросам об этих операциях, список и чужие не затронуты', async () => {
+    const [own, foreign] = [titled(OWN), titled('Чужая работа')];
+    await request('', own);
+    await request('', foreign);
+    await turnOn('unavailable', 3, { title: OWN });
+    for (const [path, body, status] of [
+      ['?limit=1', undefined, 200],
+      ['', foreign, 200],
+      ['', titled(`${OWN} `), 202],
+      ['', 'не конверт', 400],
+      [`/${foreign.operation_id}`, undefined, 200],
+      [`/${randomUUID()}`, undefined, 404],
+      ['/%00', undefined, 404],
+      ['/%', undefined, 400],
+    ] as const) {
+      expect((await request(path, body)).status, `${path} ${JSON.stringify(body)}`).toBe(status);
+    }
+    expect(await mode('unavailable')).toMatchObject({ enabled: true, remaining: 3 });
+
+    const fresh = titled(OWN);
+    expect((await request('', fresh)).status).toBe(503);
+    expect(await received(fresh.reference)).toEqual([]);
+    expect((await request(`/${own.operation_id}`)).status).toBe(503);
+    expect((await request(`/${own.operation_id}/`)).status).toBe(503);
+    expect(await mode('unavailable')).toMatchObject({ enabled: false, remaining: 0 });
+    expect((await request('', fresh)).status).toBe(202);
+  });
+
+  test.each<[string, object]>([
+    ['lose_response_after_execution', {}],
+    ['malformed_response', {}],
+    ['hold_response', { ms: 1 }],
+    ['slow_execution', { ms: 1 }],
+    ['reorder_events', {}],
+    ['drop_event', {}],
+    ['delay_event', { ms: 1 }],
+    ['duplicate_event', {}],
+    ['malformed_event', {}],
+  ])('%s: чужая операция единицу не тратит и не портится', async (kind, params) => {
+    await turnOn(kind, 1, { ...params, title: OWN });
+    const foreign = titled('Чужая работа');
+    expect(await request('', foreign)).toMatchObject({ status: 202, body: { version: 1 } });
+    await finished(foreign.operation_id);
+    expect(await outgoing(foreign.operation_id)).toMatchObject([
+      { sent_last: false },
+      { duplicated: false, body: expect.stringMatching(/\}$/) },
+    ]);
+    expect((await outgoing(foreign.operation_id)).map((e) => e.status)).not.toContain('dropped');
+    expect(await mode(kind)).toMatchObject({ enabled: true, remaining: 1 });
+
+    const own = titled(OWN);
+    await request('', own).catch(() => {}); // one of the modes breaks the connection
+    await finished(own.operation_id);
+    expect(await mode(kind)).toMatchObject({ enabled: false, remaining: 0 });
+  });
+});
+
 describe('управление режимами', () => {
   test('20 одновременных запросов в два процесса: затронуто ровно 5', async () => {
     const second = await stack.spawnEmulator();
@@ -503,6 +567,14 @@ describe('управление режимами', () => {
     ['ms строкой', 'delay_event', { enabled: true, remaining: 1, params: { ms: '5' } }],
     ['ms больше часа', 'hold_response', { enabled: true, remaining: 1, params: { ms: HOUR + 1 } }],
     ['лишний параметр', 'drop_event', { enabled: true, remaining: 1, params: { ms: 5 } }],
+    ['тема пустая', 'drop_event', { enabled: true, remaining: 1, params: { title: ' ' } }],
+    ['тема числом', 'drop_event', { enabled: true, remaining: 1, params: { title: 5 } }],
+    [
+      'тема длиннее 200',
+      'drop_event',
+      { enabled: true, remaining: 1, params: { title: 'я'.repeat(201) } },
+    ],
+    ['тема с U+0000', 'drop_event', { enabled: true, remaining: 1, params: { title: 'a\0' } }],
     ['params списком', 'drop_event', { enabled: true, remaining: 1, params: [] }],
     ['тело списком', 'unavailable', []],
     ['не JSON', 'unavailable', '{'],

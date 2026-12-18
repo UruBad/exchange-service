@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import {
@@ -91,36 +91,38 @@ describe('факт пишет одна функция', () => {
   const THE_ONLY = 'apps/api/src/exchange/apply-fact.ts';
   const writes = (source: Source) => source.strings.flatMap((s) => writtenColumns(s, 'operations'));
 
-  test('столбцы факта есть в схеме, и сама схема их не меняет', async () => {
-    const schema = await read('apps/api/migrations/001_init.sql');
-    const table = /CREATE TABLE operations \(([\s\S]*?)\n\);/.exec(schema)?.[1] ?? '';
+  const forbidden = (columns: string[]) =>
+    columns.filter((column) => FACT.includes(column) || column.includes(HOLE));
+
+  test('столбцы факта есть в схеме, и ни одна миграция их не меняет', async () => {
+    const dir = 'apps/api/migrations';
+    const names = (await readdir(join(ROOT, dir))).filter((name) => name.endsWith('.sql'));
+    expect(names).toContain('001_init.sql');
+    const initial = await read(`${dir}/001_init.sql`);
+    const table = /CREATE TABLE operations \(([\s\S]*?)\n\);/.exec(initial)?.[1] ?? '';
     for (const column of FACT) expect(table).toMatch(new RegExp(`^ {2}${column} `, 'm'));
-    expect(writtenColumns(schema, 'operations')).toEqual([]);
-    expect(schema).not.toMatch(/CREATE (OR REPLACE )?(FUNCTION|PROCEDURE|TRIGGER|RULE)/i);
+    for (const name of names) {
+      const schema = await read(`${dir}/${name}`);
+      expect(forbidden(writtenColumns(schema, 'operations')), name).toEqual([]);
+      // code that the database runs by itself would be out of sight here
+      expect(schema, name).not.toMatch(
+        /\bCREATE\s+(OR\s+REPLACE\s+)?(CONSTRAINT\s+)?(FUNCTION|PROCEDURE|TRIGGER|RULE)\b|\bEXECUTE\s+('|\$|format)/i,
+      );
+    }
   });
 
   test('execution, версию, результат, причину и дату пишет только apply-fact.ts', () => {
-    const forbidden = [...FACT, HOLE];
     const others = api.filter((source) => source.path !== THE_ONLY);
     expect(others).toHaveLength(api.length - 1);
-    const found = violations(others, (source) =>
-      writes(source).filter((c) => forbidden.some((f) => c === f || c.includes(HOLE))),
-    );
-    expect(found).toEqual([]);
+    expect(violations(others, (source) => forbidden(writes(source)))).toEqual([]);
     const own = api.filter((source) => source.path === THE_ONLY).flatMap(writes);
     expect(own).toEqual(expect.arrayContaining(FACT));
-    // and only one exported function leads there
-    const writers = api.filter((s) => writes(s).length > 0).map((s) => s.path.split('/').at(-1));
-    expect(writers.sort()).toEqual([
-      'actions.ts',
-      'apply-fact.ts',
-      'deliver.ts',
-      'tasks.service.ts',
-    ]);
+    // the test does read what the others write
+    expect(others.flatMap(writes)).toEqual(expect.arrayContaining(['delivery', 'control']));
   });
 
   test.each<[string, string, string[]]>([
-    ['в одну строку', '`UPDATE operations SET execution = $1`', ['execution']],
+    ['в одну строку', '`UPDATE operations SET execution = $1 WHERE id = $2`', ['execution']],
     [
       'в несколько строк, с комментариями и кавычками',
       '`update\n  /* x */ only public."operations" as o\n set -- y\n "execution"\n = $1, error=$2 where id = $3`',
@@ -128,7 +130,7 @@ describe('факт пишет одна функция', () => {
     ],
     [
       'списком',
-      "'UPDATE operations SET (result, error) = ($1, $2), control = $3'",
+      "'UPDATE operations SET (result, error) = ($1, $2), control = $3 WHERE id = $4'",
       ['result', 'error', 'control'],
     ],
     [
@@ -143,18 +145,39 @@ describe('факт пишет одна функция', () => {
     ],
     [
       'при конфликте вставки',
-      '`INSERT INTO operations (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET external_version = 9`',
+      '`INSERT INTO operations (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET external_version = 9 RETURNING id`',
       ['id', 'external_version'],
     ],
     [
       'через MERGE',
-      '`MERGE INTO operations o USING t ON t.id = o.id WHEN MATCHED THEN UPDATE SET result = t.r`',
+      '`MERGE INTO operations o USING t ON t.id = o.id WHEN MATCHED THEN UPDATE SET result = t.r RETURNING o.id`',
       ['result'],
     ],
-    ['склейкой строк', "'UPDATE operations ' + 'SET execution = ' + value", ['execution']],
+    ['склейкой строк', "'UPDATE operations ' + 'SET execution = ' + value", ['execution', HOLE]],
     ['имя столбца вычислено', `\`UPDATE operations SET \${name} = $1\``, [HOLE]],
-    ['имя таблицы вычислено', `\`UPDATE \${table} SET execution = $1\``, ['execution']],
+    ['имя таблицы вычислено', `\`UPDATE \${table} SET execution = $1;\``, ['execution']],
     ['хвост вычислен', "'UPDATE operations SET ' + rest", [HOLE]],
+    [
+      'столбец добавлен по условию',
+      `\`UPDATE operations SET control = $1\${done ? ", execution = 'succeeded'" : ''} WHERE id = $2\``,
+      ['control', HOLE],
+    ],
+    ['хвост из переменной', "'UPDATE operations SET control = $1' + extra", ['control', HOLE]],
+    [
+      'дописано после +=',
+      `'UPDATE operations SET control = $1'; sql += ", execution = 'failed'"`,
+      ['control', HOLE],
+    ],
+    [
+      'собрано из списка',
+      `['UPDATE operations SET control = $1', ", execution = 'failed'"].join('')`,
+      ['control', HOLE],
+    ],
+    [
+      'условие после WHERE вычислено',
+      `\`UPDATE operations SET control = $1 WHERE \${where}\``,
+      ['control'],
+    ],
     ['другая таблица', '`UPDATE discrepancies SET error = $1`', []],
     ['замок', '`SELECT execution FROM t FOR NO KEY UPDATE OF operations`', []],
     ['только чтение', "`SELECT 1 FROM operations o WHERE o.execution = 'failed'`", []],

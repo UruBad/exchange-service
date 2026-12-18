@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
-import { Controller, Get, Res } from '@nestjs/common';
+import { Controller, Get, Res, UseGuards } from '@nestjs/common';
+import { LocalHost } from '../local-host.js';
 
 type Response = {
   setHeader(name: string, value: string): void;
@@ -23,6 +24,7 @@ function send(res: Response, name: string) {
 }
 
 /** The demonstration page: plain files, no build step. */
+@UseGuards(LocalHost)
 @Controller()
 export class PanelController {
   @Get()

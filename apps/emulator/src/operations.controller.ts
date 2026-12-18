@@ -48,10 +48,11 @@ export class OperationsController implements BeforeApplicationShutdown {
   @Post()
   async post(@Body() body: unknown, @Res() res: Response) {
     const { created, operation } = await this.operations.accept(body);
-    const lost = await this.modes.take('lose_response_after_execution');
+    const { title } = operation.payload;
+    const lost = await this.modes.take('lose_response_after_execution', title);
     if (lost) await this.executor.finish(operation.operation_id);
-    const malformed = !lost && (await this.modes.take('malformed_response'));
-    const held = await this.modes.take('hold_response');
+    const malformed = !lost && (await this.modes.take('malformed_response', title));
+    const held = await this.modes.take('hold_response', title);
     if (held) await sleep(held.ms, undefined, { signal: this.stopping.signal }).catch(() => {});
 
     if (lost) res.socket?.destroy();

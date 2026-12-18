@@ -102,13 +102,17 @@ export async function readSources(dir: string): Promise<Source[]> {
 
 const IDENTIFIER = `"?[a-z_][a-z0-9_]*"?`;
 
-/** Names on the left of "=" in the SET clause that the text begins with. */
+/**
+ * Names on the left of "=" in the SET clause that the text begins with. HOLE is among them if the
+ * clause has a computed part, or if the text ends before the clause does: more may be added to it.
+ */
 function assigned(sql: string): string[] {
   const names: string[] = [];
   let parentheses = 0;
   let cases = 0;
   let item = '';
   let previous = '';
+  let ended = false;
   const take = () => {
     const left = /^\s*\(?([^=]*?)\)?\s*=/.exec(item)?.[1];
     // a part that assigns nothing cannot be read, and what cannot be read is not trusted
@@ -120,17 +124,19 @@ function assigned(sql: string): string[] {
     if (token === ')') parentheses--;
     if (token === 'case') cases++;
     if (token === 'end') cases--;
-    if (parentheses < 0) break; // the end of a statement inside WITH
     const top = parentheses === 0 && cases === 0;
-    if (top && token === ';') break;
-    if (top && /^(where|returning|when)$/.test(token)) break;
-    if (top && token === 'from' && previous !== 'distinct') break;
+    ended =
+      parentheses < 0 || // of a statement inside WITH
+      (top && /^(;|where|returning|when)$/.test(token)) ||
+      (top && token === 'from' && previous !== 'distinct');
+    if (ended) break;
+    if (token.includes(HOLE)) names.push(HOLE);
     if (top && token === ',') take();
     else item += token;
     if (token.trim()) previous = token;
   }
   take();
-  return names;
+  return ended ? names : [...names, HOLE];
 }
 
 /**

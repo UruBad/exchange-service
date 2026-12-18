@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { loginAs } from './support/client.js';
 import { exchangeOf, type Mode } from './support/exchange.js';
@@ -66,8 +68,90 @@ function startSeed(env: Record<string, string> = {}) {
     });
   }
   const ended = once(child, 'close').then(([code]) => ({ code: code as number | null, output }));
-  return { ended, kill: (signal: NodeJS.Signals) => child.kill(signal) };
+  return { ended, output: () => output, kill: (signal: NodeJS.Signals) => child.kill(signal) };
 }
+/** The key of an example never changes: a set made by one version is found by the next. */
+const keyOf = (state: string, number = 1) =>
+  createHash('sha256')
+    .update(`demo-seed/${state}/${number}`)
+    .digest('hex')
+    .slice(0, 32)
+    .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+
+/** Another person who works in the same stand all the time, with tasks of the same kind. */
+async function startNeighbour() {
+  const boris = await loginAs(stack, 'boris');
+  const tasks: string[] = [];
+  let working = true;
+  const work = (async () => {
+    while (working) {
+      // the application may be down: one of the tests kills it
+      const reply = await boris
+        .post('/api/tasks', {
+          title: `Работа соседа ${tasks.length}`,
+          object_code: `OBJ-100${1 + (tasks.length % 9)}`,
+          instructions: 'Обычная работа',
+          idempotency_key: randomUUID(),
+          confirm_similar: true,
+        })
+        .catch(() => null);
+      if (reply?.status === 201) tasks.push((reply.body as { id: string }).id);
+      await sleep(120);
+    }
+  })();
+  return {
+    tasks,
+    async stop() {
+      working = false;
+      await work;
+    },
+    /** Every task was sent once, accepted, executed in the usual time and reported. */
+    async noticedNothing() {
+      expect(tasks.length).toBeGreaterThan(20);
+      const unlike = (condition: string) =>
+        sql(
+          `SELECT t.title, o.delivery, o.execution FROM tasks t JOIN operations o ON o.task_id = t.id
+           WHERE t.id = ANY($1) AND NOT (${condition})`,
+          [tasks],
+        );
+      await expect
+        .poll(() => unlike(`o.delivery = 'accepted' AND o.execution = 'succeeded'`), {
+          timeout: 15_000,
+        })
+        .toEqual([]);
+      expect(
+        await unlike(`(SELECT count(*) FROM delivery_attempts a WHERE a.operation_id = o.id) = 1
+          AND NOT EXISTS (SELECT FROM inbox_events e WHERE e.disposition = 'quarantined'
+                          AND position(convert_to(o.id::text, 'UTF8') IN e.raw_body) > 0)
+          AND NOT EXISTS (SELECT FROM discrepancies d WHERE d.operation_id = o.id
+                          AND d.kind <> 'missed_update')`),
+      ).toEqual([]);
+      const { rows } = await stack.emulatorDb.query(
+        `SELECT payload ->> 'title' AS title FROM operations
+         WHERE reference = ANY($1) AND run_after > created_at + interval '1 second'`,
+        [tasks],
+      );
+      expect(rows).toEqual([]);
+    },
+  };
+}
+const createAsAnna = async (key: string, over: object) => {
+  const anna = await loginAs(stack, 'anna');
+  const reply = await anna.post('/api/tasks', {
+    title: 'Покраска ограждения склада',
+    object_code: 'OBJ-0000',
+    instructions: 'Зачистить и покрасить ограждение в два слоя.',
+    idempotency_key: key,
+    confirm_similar: true,
+    ...over,
+  });
+  expect(reply.status).toBe(201);
+  return (reply.body as { id: string }).id;
+};
+const tasksOfAnna = () =>
+  sql(`SELECT t.id, t.title, t.object_code FROM tasks t JOIN users u ON u.id = t.author_id
+       WHERE u.login = 'anna' ORDER BY t.created_at`);
+
 const seed = async (env?: Record<string, string>) => {
   const result = await startSeed(env).ended;
   expect(result, result.output).toMatchObject({ code: 0 });
@@ -109,78 +193,197 @@ const theSet = async () => {
            OR (o.execution IN ('unconfirmed', 'running') AND o.delivery = 'accepted'
                AND NOT EXISTS (SELECT FROM discrepancies d WHERE d.operation_id = o.id))`);
   await expect.poll(moving, { timeout: 20_000 }).toEqual([]);
+  const own = (await tasksOfAnna()).map((t) => t.id);
   return {
-    tasks: await sql(`SELECT t.id, t.title, o.delivery, o.execution, o.control, o.row_version
-                      FROM tasks t JOIN operations o ON o.task_id = t.id ORDER BY t.id`),
-    discrepancies: await sql('SELECT id, kind, status FROM discrepancies ORDER BY id'),
+    tasks: await sql(
+      `SELECT t.id, t.title, o.delivery, o.execution, o.control, o.row_version
+                      FROM tasks t JOIN operations o ON o.task_id = t.id
+                      WHERE t.id = ANY($1) ORDER BY t.id`,
+      [own],
+    ),
+    discrepancies: await sql(
+      `SELECT d.id, d.kind, d.status FROM discrepancies d
+                              JOIN operations o ON o.id = d.operation_id
+                              WHERE o.task_id = ANY($1) ORDER BY d.id`,
+      [own],
+    ),
     messages: await sql(`SELECT id FROM inbox_events WHERE disposition = 'quarantined'`),
     actions: await sql('SELECT id FROM operator_actions ORDER BY id'),
   };
 };
 
 describe('npm run demo:seed', () => {
-  test('дважды подряд один набор: по примеру каждого состояния', async () => {
-    await turnOn('drop_event', null); // left over from a demonstration
-    const output = await seed();
-    expect(await modesOn()).toEqual([]);
-    const accepted = await sql(`SELECT 1 FROM operations o WHERE o.delivery = 'accepted'
-      AND o.execution = 'running' AND NOT EXISTS (
-        SELECT FROM discrepancies d WHERE d.operation_id = o.id)`);
-    expect(accepted, 'принято').toHaveLength(1);
+  test('дважды подряд один набор, сосед работает всё это время и ничего не замечает', async () => {
+    const neighbour = await startNeighbour();
+    let output: string;
+    try {
+      output = await seed();
+      expect(await modesOn()).toEqual([]);
+      const accepted = await sql(`SELECT t.title FROM operations o JOIN tasks t ON t.id = o.task_id
+        WHERE o.delivery = 'accepted' AND o.execution = 'running' AND t.title NOT LIKE 'Работа соседа%'
+          AND NOT EXISTS (SELECT FROM discrepancies d WHERE d.operation_id = o.id)`);
+      expect(accepted, 'принято').toHaveLength(1);
+    } finally {
+      await neighbour.stop();
+    }
     expect(await missing()).toEqual([]);
+    await neighbour.noticedNothing();
 
     const first = await theSet();
     expect(first.tasks).toHaveLength(11);
     expect(first.messages).toHaveLength(1);
     expect(first.actions).toHaveLength(1);
-    const { rows: repeated } = await stack.emulatorDb.query(
-      'SELECT reference FROM executions GROUP BY reference HAVING count(*) > 1',
+    const { rows } = await stack.emulatorDb.query(
+      `SELECT (SELECT count(*)::int FROM (SELECT FROM executions GROUP BY reference
+                                          HAVING count(*) > 1) repeated) AS repeated,
+              (SELECT extract(epoch FROM max(run_after) - now())::float8 FROM operations) AS longest`,
     );
-    expect(repeated).toEqual([]);
+    expect(rows[0].repeated).toBe(0);
+    expect(rows[0].longest).toBeGreaterThan(3000);
+    expect(rows[0].longest).toBeLessThanOrEqual(3600);
     for (const word of [...Object.keys(EXAMPLES), 'принято', 'anna', 'olga', 'demo']) {
       expect(output.toLowerCase()).toContain(word);
     }
     for (const { id } of first.tasks) expect(output).toContain(`${stack.apiUrl}/tasks/${id}`);
 
-    await seed();
+    const again = await startNeighbour();
+    try {
+      await seed();
+      await expect.poll(() => again.tasks.length, { timeout: 15_000 }).toBeGreaterThan(20);
+    } finally {
+      await again.stop();
+    }
+    await again.noticedNothing();
     expect(await theSet()).toEqual(first);
     expect(await modesOn()).toEqual([]);
     expect(await missing()).toEqual([]);
   });
 
-  test('прерван или сломался на полпути: сбои выключены, повтор доводит до конца', async () => {
-    const created = (n: number) =>
-      expect
-        .poll(async () => (await sql('SELECT 1 FROM tasks')).length, { interval: 5 })
-        .toBeGreaterThanOrEqual(n);
-
-    // in the window between the order and what the failure mode does to it
-    const stopped = startSeed();
-    await created(1);
-    stopped.kill('SIGINT');
-    expect((await stopped.ended).code).toBe(130);
+  test('остановлен на каждом шаге: повтор доводит до конца, сосед ничего не замечает', async () => {
+    const neighbour = await startNeighbour();
+    const stops = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGKILL'] as const;
+    try {
+      for (let step = 1; step <= 11; step++) {
+        const signal = stops[step % 4] as NodeJS.Signals;
+        const before = (await tasksOfAnna()).length;
+        const run = startSeed();
+        // right after the order has been made: whether the failure meets it is a matter of chance
+        await expect
+          .poll(
+            async () => new Set((await tasksOfAnna()).map((t) => t.title + t.object_code)).size,
+            { interval: 5, timeout: 60_000 },
+          )
+          .toBeGreaterThanOrEqual(step);
+        await expect.poll(run.output, { interval: 5 }).toContain('Создаём'); // it has started
+        run.kill(signal);
+        const { code, output } = await run.ended;
+        if (signal === 'SIGKILL') continue; // nobody is left to turn the failures off
+        expect(code, output).toBe(130);
+        expect(output).toContain('Остановлено');
+        expect(await modesOn(), `шаг ${step}, ${signal}`).toEqual([]);
+        expect((await tasksOfAnna()).length - before).toBeLessThanOrEqual(5);
+      }
+      await seed();
+    } finally {
+      await neighbour.stop();
+    }
     expect(await modesOn()).toEqual([]);
+    expect(await missing()).toEqual([]);
+    await neighbour.noticedNothing();
+    const first = await theSet();
+    await seed();
+    expect(await theSet()).toEqual(first);
+  });
 
+  test('приложение пропало на полпути: сбои выключены, повтор доводит до конца', async () => {
     const broken = startSeed();
     await expect.poll(modesOn, { interval: 20 }).toContain('unavailable');
     await stack.killApi();
     const { code, output } = await broken.ended;
     expect(code).toBe(1);
-    expect(output).toMatch(/Не получилось/);
+    expect(output).toMatch(/Не получилось: пример «/);
     expect(await modesOn()).toEqual([]);
     await stack.startApi();
-
-    const killed = startSeed();
-    await expect.poll(modesOn, { interval: 20 }).toContain('unavailable');
-    killed.kill('SIGKILL'); // nobody is left to turn the failures off
-    await killed.ended;
-
     await seed();
-    expect(await modesOn()).toEqual([]);
     expect(await missing()).toEqual([]);
-    const first = await theSet();
+  });
+
+  test('сбой не подействовал: назван пример, одно задание за запуск, повтор возможен всегда', async () => {
+    let stealing = true;
+    const thief = (async () => {
+      while (stealing) await control('DELETE');
+    })();
+    try {
+      for (let run = 1; run <= 22; run++) {
+        const { code, output } = await startSeed().ended;
+        expect(code, output).toBe(1);
+        expect(output).toContain('Не получилось: пример «Результат задерживается»');
+        expect(await tasksOfAnna()).toHaveLength(run);
+      }
+    } finally {
+      stealing = false;
+      await thief;
+    }
     await seed();
-    expect(await theSet()).toEqual(first);
+    expect(await missing()).toEqual([]);
+    expect(await tasksOfAnna()).toHaveLength(22 + 11);
+  });
+
+  test.each(['Выполнено', 'Неразобранное сообщение'])(
+    'ошибка в примере «%s» останавливает соседние до выключения сбоев',
+    async (state) => {
+      // the key is taken by another content, so this example fails at once
+      await createAsAnna(keyOf(state), { title: 'Занято' });
+      const { code, output } = await startSeed().ended;
+      expect(code).toBe(1);
+      expect(output).toContain(`Не получилось: пример «${state}»`);
+      expect(output.split('Не получилось')[1]).toMatch(/^.*\nСбои.*выключены\.\n$/); // no more work
+      expect(await modesOn()).toEqual([]);
+      const titles = (await tasksOfAnna()).map((t) => t.title);
+      expect(titles).not.toContain('Промывка резервной линии'); // the next one of its neighbours
+    },
+  );
+
+  test('сбои, включённые человеком, возвращаются как были', async () => {
+    await turnOn('unavailable', null);
+    await turnOn('drop_event', 3);
+    await turnOn('duplicate_event', null, { title: 'Моя работа' });
+    await turnOn('malformed_event', 2, { title: 'Моя работа' });
+    const set = async () => ((await control('GET')).body as Mode[]).filter((m) => m.enabled);
+    const before = await set();
+    const run = startSeed();
+    await expect.poll(async () => (await tasksOfAnna()).length).toBeGreaterThan(1);
+    await turnOn('hold_response', 1000, { ms: 1 }); // turned on meanwhile: it stays too
+    const { code, output } = await run.ended;
+    expect(code, output).toBe(0);
+    expect((await set()).filter((m) => m.kind !== 'hold_response')).toEqual(before);
+    expect(await modesOn()).toContain('hold_response');
+    expect(output).toMatch(/На время заполнения выключены.*«Недоступность», «Потеря события»/);
+    expect(output).toMatch(/Снова включены.*«Недоступность»/);
+
+    const stopped = startSeed();
+    await expect.poll(modesOn, { interval: 5 }).not.toContain('drop_event');
+    stopped.kill('SIGHUP');
+    expect((await stopped.ended).code).toBe(130);
+    expect((await set()).filter((m) => m.kind !== 'hold_response')).toEqual(before);
+  });
+
+  test('отклонённое уже исправил человек: его исправление и есть пример', async () => {
+    const rejected = await createAsAnna(keyOf('Отклонено'), {});
+    await expect
+      .poll(() =>
+        sql(`SELECT 1 FROM operations WHERE task_id = $1 AND delivery = 'rejected'`, [rejected]),
+      )
+      .toHaveLength(1);
+    const manual = await createAsAnna(randomUUID(), {
+      title: 'Покраска забора',
+      object_code: 'OBJ-1010',
+      corrects_task_id: rejected,
+    });
+    const output = await seed();
+    expect(output).toContain(`${stack.apiUrl}/tasks/${manual}`);
+    expect(await tasksOfAnna()).toHaveLength(11);
+    expect(await missing()).toEqual([]);
   });
 
   test.each([

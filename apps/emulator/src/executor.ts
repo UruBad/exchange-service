@@ -84,7 +84,7 @@ export class Executor implements OnApplicationBootstrap, BeforeApplicationShutdo
     return withTx(this.db, async (tx) => {
       const op = await lock(tx, operationId);
       if (op?.status !== 'accepted') return false;
-      const sent_last = (await this.modes.take('reorder_events', tx)) !== null;
+      const sent_last = (await this.modes.take('reorder_events', op.payload.title, tx)) !== null;
       await advance(tx, operationId, { status: 'running' }, { sent_last });
       return true;
     });
@@ -101,7 +101,12 @@ export class Executor implements OnApplicationBootstrap, BeforeApplicationShutdo
       ]);
       const outcome = outcomeOf(op);
       const status = 'result' in outcome ? 'succeeded' : 'failed';
-      await advance(tx, operationId, { status, ...outcome }, await this.resultEvent(tx));
+      await advance(
+        tx,
+        operationId,
+        { status, ...outcome },
+        await this.resultEvent(op.payload.title, tx),
+      );
       return true;
     });
   }
@@ -126,12 +131,12 @@ export class Executor implements OnApplicationBootstrap, BeforeApplicationShutdo
   }
 
   /** The modes for the event with the result. A dropped event leaves the others untouched. */
-  private async resultEvent(tx: PoolClient): Promise<EventFailures> {
-    if (await this.modes.take('drop_event', tx)) return { dropped: true };
+  private async resultEvent(title: string, tx: PoolClient): Promise<EventFailures> {
+    if (await this.modes.take('drop_event', title, tx)) return { dropped: true };
     return {
-      delayMs: (await this.modes.take('delay_event', tx))?.ms,
-      duplicated: (await this.modes.take('duplicate_event', tx)) !== null,
-      malformed: (await this.modes.take('malformed_event', tx)) !== null,
+      delayMs: (await this.modes.take('delay_event', title, tx))?.ms,
+      duplicated: (await this.modes.take('duplicate_event', title, tx)) !== null,
+      malformed: (await this.modes.take('malformed_event', title, tx)) !== null,
     };
   }
 }

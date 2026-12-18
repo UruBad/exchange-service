@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { AppModule } from './app.module.js';
+import { AppModule, WorkerModule } from './app.module.js';
 import type { Config } from './config.js';
 import { isEventsPath } from './exchange/events.controller.js';
 import { MAX_BODY_BYTES } from './exchange/wire.js';
@@ -22,5 +22,12 @@ export async function createApp({ webDir }: Pick<Config, 'webDir'>) {
   app.useBodyParser('json'); // skips a body that has been read
   app.enableShutdownHooks();
   if (webDir && existsSync(webDir)) serveWebApp(app, webDir);
+  return app;
+}
+
+/** The worker process, likewise; HTTP only for health checks. */
+export async function createWorkerApp() {
+  const app = await NestFactory.create(WorkerModule, { logger: ['error', 'warn'] });
+  app.enableShutdownHooks();
   return app;
 }

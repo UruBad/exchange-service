@@ -19,18 +19,11 @@ import type { Pool } from 'pg';
 import { DB_POOL } from './db/health.js';
 import { Executor } from './executor.js';
 import { FailureModes } from './failure-modes.js';
+import { LocalHost } from './local-host.js';
 import { snapshot } from './operations.js';
 
 /** The panel shows this many operations; those executed more than once come first. */
 const SHOWN = 50;
-
-/** `origin` is what a browser says about the page that sends the request. */
-function isOwnPage(origin: string, host: string | undefined): boolean {
-  // the name matters too: a foreign one may lead to 127.0.0.1
-  return (
-    origin === `http://${host}` && /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host ?? '')
-  );
-}
 
 /**
  * There is no login, and any page in the same browser can reach localhost. A change therefore has
@@ -49,7 +42,8 @@ class LocalChanges implements CanActivate {
         message: 'Ожидается Content-Type: application/json',
       });
     }
-    if (headers.origin !== undefined && !isOwnPage(headers.origin, headers.host)) {
+    // what a browser says about the page that sends the request; LocalHost has checked the host
+    if (headers.origin !== undefined && headers.origin !== `http://${headers.host}`) {
       throw new ForbiddenException({
         code: 'FOREIGN_PAGE',
         message: 'Переключать сбои может только панель эмулятора',
@@ -60,7 +54,7 @@ class LocalChanges implements CanActivate {
 }
 
 /** What really happened, and the failure modes, for tests and the demonstration. No login: the port is on localhost. */
-@UseGuards(LocalChanges)
+@UseGuards(LocalHost, LocalChanges)
 @Controller('control')
 export class ControlController {
   constructor(
@@ -104,12 +98,20 @@ export class ControlController {
     return rows;
   }
 
+  /** `garbled_events`: what has become of the events that a failure mode made unreadable. */
   @Get('operations')
-  async operations() {
+  async operations(@Query('reference') reference?: unknown) {
+    const filter = reference === undefined ? null : String(reference);
+    if (filter?.includes('\0')) return [];
     const { rows } = await this.db.query(
       `SELECT operation_id, reference, payload, status, version, result, error, post_count,
-              created_at, updated_at
-       FROM operations ORDER BY created_at, operation_id`,
+              run_after, created_at, updated_at,
+              ARRAY(SELECT e.status FROM outgoing_events e
+                    WHERE e.operation_id = o.operation_id AND e.body IS NOT JSON
+                    ORDER BY e.version) AS garbled_events
+       FROM operations o WHERE $1::text IS NULL OR reference = $1
+       ORDER BY created_at, operation_id`,
+      [filter],
     );
     return rows;
   }
