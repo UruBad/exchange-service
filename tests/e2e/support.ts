@@ -204,7 +204,7 @@ export function emulatorOf(stack: Stack) {
   return {
     turnOn,
     turnOff: async () => {
-      expect((await fetch(modes, { method: 'DELETE' })).status).toBe(204);
+      expect((await fetch(modes, { method: 'DELETE', headers: json })).status).toBe(204);
     },
     /** No event of the next operation arrives within the test. */
     async withholdEvents() {

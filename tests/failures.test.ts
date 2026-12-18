@@ -473,6 +473,7 @@ describe('управление режимами', () => {
       'malformed_response',
       'malformed_event',
       'hold_response',
+      'slow_execution',
     ];
     expect(await modes()).toEqual(kinds.map((kind) => ({ kind, ...off })));
     await turnOn('unavailable', null);

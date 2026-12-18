@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Панель эмулятора внешней системы</title>
+    <link rel="icon" href="/panel.svg" />
+    <link rel="stylesheet" href="/panel.css" />
+    <script type="module" src="/panel.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Панель эмулятора внешней системы</h1>
+      <p>Здесь включают сбои и видят, что внешняя система исполнила на самом деле.</p>
+      <p id="told" role="status"></p>
+
+      <section aria-labelledby="scenarios-title">
+        <h2 id="scenarios-title">Готовые сценарии</h2>
+        <p class="muted">Сценарий сначала выключает все остальные сбои.</p>
+        <ul class="scenarios">
+          <li>
+            <button type="button" data-scenario="lost-answer">Потеря ответа с повтором</button>
+            <p>
+              Создайте одно задание: сервис отправит его дважды, исполнение будет одно, и задание
+              станет «Выполнено».
+            </p>
+          </li>
+          <li>
+            <button type="button" data-scenario="unavailable">Долгая недоступность</button>
+            <p>
+              Создайте задание: когда попытки кончатся (около 15 секунд), оно перейдёт в «Нужна
+              помощь», а после выключения сбоев оператор повторит отправку.
+            </p>
+          </li>
+          <li>
+            <button type="button" data-scenario="unreadable-answer">Неразборчивый ответ</button>
+            <p>
+              Создайте одно задание: оно попадёт в «Нужна помощь» без повторной отправки, а результат
+              принесёт «Запросить состояние» или ближайшая сверка.
+            </p>
+          </li>
+          <li>
+            <button type="button" data-scenario="lost-result">Потерянный результат</button>
+            <p>
+              Создайте одно задание: оно останется «Принято, выполняется», пока результат не принесёт
+              сверка или «Запросить состояние».
+            </p>
+          </li>
+          <li>
+            <button type="button" id="all-off">Выключить все сбои</button>
+            <p>Внешняя система снова работает как обычно.</p>
+          </li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="modes-title">
+        <h2 id="modes-title">Режимы сбоев</h2>
+        <p class="muted">
+          Пустое «Сколько раз» означает «пока не выключат». Чтобы изменить числа, выключите режим.
+        </p>
+        <ul class="modes" id="modes"></ul>
+      </section>
+
+      <section aria-labelledby="operations-title">
+        <h2 id="operations-title">Операции и исполнения</h2>
+        <p id="totals">Загружаем…</p>
+        <table id="operations" hidden>
+          <thead>
+            <tr>
+              <th scope="col">Задание</th>
+              <th scope="col">Состояние</th>
+              <th scope="col">Версия</th>
+              <th scope="col">Получено отправок</th>
+              <th scope="col">Исполнений задания</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </section>
+    </main>
+  </body>
+</html>

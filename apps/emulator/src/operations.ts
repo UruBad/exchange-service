@@ -8,6 +8,8 @@ import {
 import type { Pool } from 'pg';
 import { CONFIG, type Config } from './config.js';
 import { DB_POOL } from './db/health.js';
+import { withTx } from './db/tx.js';
+import { FailureModes } from './failure-modes.js';
 
 export type Status = 'accepted' | 'running' | 'succeeded' | 'failed';
 export type Payload = { title: string; object_code: string; instructions: string };
@@ -136,6 +138,7 @@ export class OperationsService {
   constructor(
     @Inject(DB_POOL) private readonly db: Pool,
     @Inject(CONFIG) private readonly config: Config,
+    @Inject(FailureModes) private readonly modes: FailureModes,
   ) {}
 
   /** A known operation_id is recognised before the payload is judged: 422 means "never accepted". */
@@ -145,13 +148,24 @@ export class OperationsService {
     if (known) return this.answerKnown(known, request);
 
     const payload = parsePayload(request.payload);
-    const { rows } = await this.db.query<OperationRow>(
-      `INSERT INTO operations (operation_id, reference, payload, run_after)
-       VALUES ($1, $2, $3, now() + $4 * interval '1 millisecond')
-       ON CONFLICT (operation_id) DO NOTHING RETURNING *`,
-      [request.operationId, request.reference, payload, this.config.executionDelayMs],
-    );
-    if (rows[0]) return { created: true, operation: rows[0] };
+    const operation = await withTx(this.db, async (tx) => {
+      const { rows } = await tx.query<OperationRow>(
+        `INSERT INTO operations (operation_id, reference, payload, run_after)
+         VALUES ($1, $2, $3, now() + $4 * interval '1 millisecond')
+         ON CONFLICT (operation_id) DO NOTHING RETURNING *`,
+        [request.operationId, request.reference, payload, this.config.executionDelayMs],
+      );
+      const slow = rows[0] && (await this.modes.take('slow_execution', tx));
+      if (slow) {
+        await tx.query(
+          `UPDATE operations SET run_after = now() + $2 * interval '1 millisecond'
+           WHERE operation_id = $1`,
+          [request.operationId, slow.ms],
+        );
+      }
+      return rows[0];
+    });
+    if (operation) return { created: true, operation };
 
     // a concurrent POST created it first, and its row is committed by now
     const winner = await this.repeated(request.operationId);

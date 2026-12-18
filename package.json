@@ -19,6 +19,7 @@
     "test:e2e": "npm run build -w apps/web && playwright test",
     "test:scripts": "node --test scripts/agent-sessions/collect.test.mjs",
     "check": "npm run lint && npm run typecheck && npm run test && npm run test:scripts && npm run test:e2e",
+    "demo:seed": "node scripts/demo-seed.ts",
     "build": "npm run build -w apps/api -w apps/emulator -w apps/web"
   },
   "devDependencies": {

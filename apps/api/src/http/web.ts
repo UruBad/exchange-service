@@ -27,7 +27,7 @@ function isScreen(req: Req): boolean {
 }
 
 export function useSecurityHeaders(app: NestExpressApplication) {
-  app.use((_req: Req, res: Res, next: Next) => {
+  app.use(function securityHeaders(_req: Req, res: Res, next: Next) {
     res.setHeader('Content-Security-Policy', CSP);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
@@ -38,7 +38,7 @@ export function useSecurityHeaders(app: NestExpressApplication) {
 export function serveWebApp(app: NestExpressApplication, dir: string) {
   app.useStaticAssets(dir);
   const index = resolve(dir, 'index.html');
-  app.use((req: Req, res: Res, next: Next) => {
+  app.use(function screenOfWebApp(req: Req, res: Res, next: Next) {
     if (isScreen(req)) res.sendFile(index);
     else next();
   });

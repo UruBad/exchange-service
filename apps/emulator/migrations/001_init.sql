@@ -49,7 +49,8 @@ CREATE TABLE failure_modes (
   kind            text PRIMARY KEY
                   CHECK (kind IN ('unavailable', 'lose_response_after_execution', 'duplicate_event',
                                   'delay_event', 'reorder_events', 'drop_event',
-                                  'malformed_response', 'malformed_event', 'hold_response')),
+                                  'malformed_response', 'malformed_event', 'hold_response',
+                                  'slow_execution')),
   enabled         boolean NOT NULL DEFAULT false,
   -- units left; null: until turned off
   remaining       integer CHECK (remaining IS NULL OR remaining >= 0),

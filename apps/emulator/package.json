@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json && cp -R src/panel/public dist/panel/"
   },
   "dependencies": {
     "@nestjs/common": "12.7.3",

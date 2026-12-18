@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { Pool, PoolClient } from 'pg';
 import { DB_POOL } from './db/health.js';
 import { withTx } from './db/tx.js';
@@ -13,11 +13,16 @@ export const KINDS = [
   'malformed_response',
   'malformed_event',
   'hold_response',
+  'slow_execution',
 ] as const;
 export type Kind = (typeof KINDS)[number];
-/** Kinds that wait need `ms`; the others take no parameters. */
-const WITH_MS: readonly Kind[] = ['delay_event', 'hold_response'];
-const MAX_MS = 3_600_000;
+const HOUR_MS = 3_600_000;
+/** Kinds that wait need `ms`, up to this much; the others take no parameters. */
+const MAX_MS: Partial<Record<Kind, number>> = {
+  delay_event: HOUR_MS,
+  hold_response: HOUR_MS,
+  slow_execution: 30 * 24 * HOUR_MS, // an order that stays unfinished for a whole demonstration
+};
 const MAX_REMAINING = 1_000_000;
 
 type Params = { ms?: number };
@@ -40,16 +45,29 @@ function parseMode(kindName: string, body: unknown): Mode {
   if (remaining !== null && !isInteger(remaining, enabled ? 1 : 0, MAX_REMAINING)) {
     throw invalid(`remaining: нужно целое число от 1 до ${MAX_REMAINING} или null`);
   }
-  const allowed = WITH_MS.includes(kind) ? ['ms'] : [];
+  const maxMs = MAX_MS[kind];
+  const allowed = maxMs ? ['ms'] : [];
   if (!isObject(params) || Object.keys(params).some((name) => !allowed.includes(name))) {
     throw invalid(`params: для ${kind} можно задать: ${allowed.join(', ') || 'ничего'}`);
   }
-  const needed = allowed.length > 0 && (enabled || 'ms' in params);
-  if (needed && !isInteger(params.ms, 1, MAX_MS)) {
-    throw invalid(`params.ms: нужно целое число от 1 до ${MAX_MS}`);
+  if (maxMs && (enabled || 'ms' in params) && !isInteger(params.ms, 1, maxMs)) {
+    throw invalid(`params.ms: нужно целое число от 1 до ${maxMs}`);
   }
   return { kind, enabled, remaining, params };
 }
+
+const once = (kind: Kind, params: Params = {}) => ({ kind, remaining: 1, params });
+/** No event of the next operation comes before its result, and the result waits for a minute. */
+const EVENTS_LATE = [once('reorder_events'), once('delay_event', { ms: 60_000 })];
+
+/** Sets of modes that show one story each; the panel tells what to expect. */
+const SCENARIOS = new Map<string, Pick<Mode, 'kind' | 'remaining' | 'params'>[]>([
+  // without late events "running" arrives first and confirms the acceptance: nothing is sent again
+  ['lost-answer', [once('lose_response_after_execution'), ...EVENTS_LATE]],
+  ['unavailable', [{ kind: 'unavailable', remaining: null, params: {} }]],
+  ['unreadable-answer', [once('malformed_response'), ...EVENTS_LATE]],
+  ['lost-result', [once('drop_event')]],
+]);
 
 /**
  * Failures turned on for a test or a demonstration. They live only in the database, so a restart
@@ -76,20 +94,36 @@ export class FailureModes {
 
   async set(kind: string, body: unknown): Promise<Mode> {
     const mode = parseMode(kind, body);
-    await this.db.query(
+    await this.save(this.db, mode);
+    return mode;
+  }
+
+  private async save(db: Pool | PoolClient, mode: Mode) {
+    await db.query(
       `INSERT INTO failure_modes (kind, enabled, remaining, params) VALUES ($1, $2, $3, $4)
        ON CONFLICT (kind) DO UPDATE
        SET enabled = $2, remaining = $3, params = $4, updated_at = clock_timestamp()`,
       [mode.kind, mode.enabled, mode.remaining, mode.params],
     );
-    return mode;
   }
 
-  async turnOffAll(): Promise<void> {
+  turnOffAll(): Promise<void> {
+    return this.replaceAll([]);
+  }
+
+  /** Turns the other modes off and those of the scenario on, at one moment for everybody. */
+  async start(scenario: string): Promise<void> {
+    const modes = SCENARIOS.get(scenario);
+    if (!modes) throw new NotFoundException({ code: 'NOT_FOUND', message: 'Нет такого сценария' });
+    await this.replaceAll(modes.map((mode) => ({ ...mode, enabled: true })));
+  }
+
+  private async replaceAll(modes: Mode[]): Promise<void> {
     await withTx(this.db, async (tx) => {
       // an execution takes its modes one after another; meeting it halfway would be a deadlock
       await tx.query('LOCK TABLE failure_modes IN EXCLUSIVE MODE');
       await tx.query('DELETE FROM failure_modes');
+      for (const mode of modes) await this.save(tx, mode);
     });
   }
 

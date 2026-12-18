@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import {
   type BeforeApplicationShutdown,
+  ConflictException,
   Inject,
   Injectable,
+  NotFoundException,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
 import type { Pool, PoolClient } from 'pg';
@@ -13,6 +15,10 @@ import { type Failure, type OperationRow, type Result, snapshot } from './operat
 import { logError, Poller } from './poller.js';
 
 const BATCH = 50;
+const REVOKED = {
+  code: 'RESULT_REVOKED',
+  message: 'Акт отозван: при проверке работ нашли ошибку',
+};
 
 /** The business outcome. A failure is an execution too. */
 function outcomeOf(op: OperationRow): { result: Result } | { error: Failure } {
@@ -100,6 +106,25 @@ export class Executor implements OnApplicationBootstrap, BeforeApplicationShutdo
     });
   }
 
+  /**
+   * The other side changes its mind about a result it has already reported, which no failure mode
+   * does. Nothing is executed again. Doing it twice changes nothing.
+   */
+  async revokeResult(operationId: string): Promise<OperationRow> {
+    return withTx(this.db, async (tx) => {
+      const op = operationId.includes('\0') ? undefined : await lock(tx, operationId);
+      if (!op) throw new NotFoundException({ code: 'NOT_FOUND', message: 'Операция не найдена' });
+      if (op.error?.code === REVOKED.code) return op;
+      if (op.status !== 'succeeded') {
+        throw new ConflictException({
+          code: 'NO_RESULT',
+          message: 'Отозвать можно только результат выполненной операции',
+        });
+      }
+      return advance(tx, operationId, { status: 'failed', error: REVOKED }, {});
+    });
+  }
+
   /** The modes for the event with the result. A dropped event leaves the others untouched. */
   private async resultEvent(tx: PoolClient): Promise<EventFailures> {
     if (await this.modes.take('drop_event', tx)) return { dropped: true };
@@ -134,7 +159,7 @@ async function advance(
   operationId: string,
   to: Pick<OperationRow, 'status'> & { result?: Result; error?: Failure },
   failures: EventFailures,
-) {
+): Promise<OperationRow> {
   const { rows } = await tx.query<OperationRow>(
     `UPDATE operations SET status = $2, result = $3, error = $4, version = version + 1,
             updated_at = clock_timestamp()
@@ -164,4 +189,5 @@ async function advance(
       failures.delayMs ?? 0,
     ],
   );
+  return op;
 }

@@ -10,9 +10,10 @@ import { Executor } from './executor.js';
 import { FailureModes } from './failure-modes.js';
 import { OperationsController } from './operations.controller.js';
 import { OperationsService } from './operations.js';
+import { PanelController } from './panel/panel.controller.js';
 
 @Module({
-  controllers: [HealthController, OperationsController, ControlController],
+  controllers: [HealthController, OperationsController, ControlController, PanelController],
   providers: [
     { provide: CONFIG, useFactory: (): Config => loadConfig() },
     { provide: DB_POOL, useFactory: () => createPool(loadConfig().databaseUrl) },
