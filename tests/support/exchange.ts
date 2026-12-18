@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { expect } from 'vitest';
-import type { Client } from './client.js';
+import { type Client, readReply } from './client.js';
 import type { Stack } from './stack.js';
 
 export type Ids = { task: string; operation: string };
+export type Mode = { kind: string; enabled: boolean; remaining: number | null; params: object };
+export const HOUR = 3_600_000;
 export type Item = {
   id: string;
   status: { text: string; code: string; tone: string };
@@ -15,11 +17,49 @@ export type Item = {
 export function exchangeOf(env: () => { stack: Stack; client: Client }) {
   const rows = async (sql: string, id: string) =>
     (await env().stack.appOwnerDb.query(sql, [id])).rows;
-  const control = async (path: string) =>
+  const emulatorRows = async (sql: string, id: string) =>
+    (await env().stack.emulatorDb.query(sql, [id])).rows;
+  const seenByEmulator = async (path: string) =>
     (await fetch(`${env().stack.emulatorUrl}/control/${path}`)).json();
+  /** The emulator's failure modes, through its own control API. */
+  const control = async (method: string, kind = '', body?: unknown) =>
+    readReply(
+      await fetch(`${env().stack.emulatorUrl}/control/failure-modes${kind && `/${kind}`}`, {
+        method,
+        headers: { 'content-type': 'application/json' },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      }),
+    );
+  const turnOn = async (kind: string, remaining: number | null, params?: object) => {
+    const reply = await control('PUT', kind, { enabled: true, remaining, params });
+    expect(reply.status, kind).toBe(200);
+    expect(reply.body).toEqual({ kind, enabled: true, remaining, params: params ?? {} });
+  };
   const view = async (task: string) => (await env().client.get(`/api/tasks/${task}`)).body as Item;
 
   return {
+    control,
+    turnOn,
+    /** No event of the next operation reaches the application until `releaseEvents`. */
+    async withholdEvents() {
+      await turnOn('reorder_events', 1); // "running" waits for the result
+      await turnOn('delay_event', 1, { ms: HOUR }); // and the result waits for an hour
+    },
+    releaseEvents: (id: string) =>
+      emulatorRows(
+        'UPDATE outgoing_events SET next_attempt_at = now() WHERE operation_id = $1',
+        id,
+      ),
+    outgoing: (id: string) =>
+      emulatorRows('SELECT * FROM outgoing_events WHERE operation_id = $1 ORDER BY version', id),
+    /** What the application has recorded about the events of the operation, unreadable ones too. */
+    inbox: (id: string) =>
+      rows(
+        `SELECT event_id, disposition, reason, convert_from(raw_body, 'UTF8') AS body
+         FROM inbox_events WHERE position(convert_to($1, 'UTF8') IN raw_body) > 0
+         ORDER BY received_at, id`,
+        id,
+      ),
     async create(object_code = 'OBJ-1001'): Promise<Ids> {
       const reply = await env().client.post('/api/tasks', {
         idempotency_key: randomUUID(),
@@ -56,10 +96,10 @@ export function exchangeOf(env: () => { stack: Stack; client: Client }) {
         .toBe('Выполнено'),
     /** The emulator's own record, by reference: a changed operation_id cannot hide a repeat. */
     executions: async (task: string) =>
-      (await control(`executions?reference=${task}`)) as { operation_id: string }[],
+      (await seenByEmulator(`executions?reference=${task}`)) as { operation_id: string }[],
     received: async (task: string) =>
       (
-        (await control('operations')) as {
+        (await seenByEmulator('operations')) as {
           operation_id: string;
           reference: string;
           payload: unknown;

@@ -25,6 +25,8 @@ export type Proc = {
   kill(signal: NodeJS.Signals): Promise<void>;
 };
 
+type ProcState = { pid: number | undefined; alive: boolean; output: string };
+
 export type Stack = {
   appDb: Pool; // runtime role, as the application sees the database
   appOwnerDb: Pool; // owner role, for test set-up and direct schema checks
@@ -36,8 +38,12 @@ export type Stack = {
   spawnWorker(env?: Record<string, string>): Promise<Proc>;
   /** What the api process has logged. */
   apiOutput(): string;
-  /** The main emulator process: its id, whether it still runs, and what it has logged. */
-  emulatorProcess(): { pid: number | undefined; alive: boolean; output: string };
+  /** The api process and the main emulator process; a restart gives each a new one. */
+  apiProcess(): ProcState;
+  emulatorProcess(): ProcState;
+  killApi(): Promise<void>;
+  /** At the same address, so the emulator's callbacks and the clients find it again. */
+  startApi(): Promise<void>;
   killEmulator(): Promise<void>;
   /** `env` overrides the emulator settings of this start only. */
   startEmulator(env?: Record<string, string>): Promise<void>;
@@ -50,12 +56,13 @@ export type Stack = {
 };
 
 /**
- * For the databases and the main emulator, whose addresses must outlive a restart. The range is
- * below the ports a system hands out itself, so only another stack could take the same one.
+ * For the databases, the main emulator and the api, whose addresses must outlive a restart. The
+ * range is below the ports a system hands out itself, so only another stack could take the same one.
  */
 const randomPort = (from: number) => () => from + Math.floor(Math.random() * 6_000);
 const databasePort = randomPort(20_000);
 const emulatorPort = randomPort(26_000);
+const apiPort = randomPort(14_000);
 const PORT_TAKEN = /EADDRINUSE|address already in use|port is already allocated/i;
 
 /** Docker may share a port with a process that listens on 127.0.0.1 without reporting an error. */
@@ -141,6 +148,12 @@ class Child {
     await this.exited;
   }
 }
+
+const stateOf = (c: Child | null): ProcState => ({
+  pid: c?.proc.pid,
+  alive: c?.alive ?? false,
+  output: c?.output.join('') ?? '',
+});
 
 const asProc = (c: Child): Proc => ({
   pid: c.proc.pid as number,
@@ -251,15 +264,13 @@ export async function startStack(
       port: mainPort,
       emulatorUrl,
       apiUrl,
-      apiChild,
+      startApi,
       ...main
     } = await onFixedPort(async (port) => {
       const emulatorUrl = `http://127.0.0.1:${port}`;
-      const apiChild = start(
-        'apps/api/src/main.ts',
-        { ...appEnv(emulatorUrl), PORT: '0', ...opts.apiEnv },
-        'api',
-      );
+      const apiEnv = { ...appEnv(emulatorUrl), PORT: String(apiPort()), ...opts.apiEnv };
+      const startApi = () => start('apps/api/src/main.ts', apiEnv, 'api');
+      const apiChild = startApi();
       const apiUrl = await listening(apiChild);
       const emuChild = withEmulator ? startEmu(port, apiUrl) : null;
       try {
@@ -268,9 +279,9 @@ export async function startStack(
         await apiChild.kill('SIGKILL');
         throw err;
       }
-      return { port, emulatorUrl, apiUrl, apiChild, emuChild };
+      return { port, emulatorUrl, apiUrl, startApi, apiChild, emuChild };
     }, opts.pickEmulatorPort ?? emulatorPort);
-    let emuChild = main.emuChild;
+    let { apiChild, emuChild } = main;
 
     const spawnedWorkers: { url: string }[] = [];
     const pgOf = (which: 'app' | 'emulator') => (which === 'app' ? app.container : emu.container);
@@ -294,12 +305,13 @@ export async function startStack(
         spawnedWorkers.push({ url: await listening(c) });
         return asProc(c);
       },
-      emulatorProcess() {
-        return {
-          pid: emuChild?.proc.pid,
-          alive: emuChild?.alive ?? false,
-          output: emuChild?.output.join('') ?? '',
-        };
+      apiProcess: () => stateOf(apiChild),
+      emulatorProcess: () => stateOf(emuChild),
+      killApi: () => apiChild.kill('SIGKILL'),
+      async startApi() {
+        if (apiChild.alive) return;
+        apiChild = startApi();
+        await listening(apiChild);
       },
       async killEmulator() {
         if (emuChild) await emuChild.kill('SIGKILL');

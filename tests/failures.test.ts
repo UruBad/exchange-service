@@ -4,7 +4,7 @@ import { loadConfig } from '../apps/api/src/config.js';
 import { deliverOnce } from '../apps/api/src/exchange/deliver.js';
 import { ExternalClient } from '../apps/api/src/exchange/external-client.js';
 import { type Client, loginAs, readReply } from './support/client.js';
-import { exchangeOf } from './support/exchange.js';
+import { exchangeOf, HOUR, type Mode } from './support/exchange.js';
 import { type Gateway, startGateway } from './support/gateway.js';
 import { EMULATOR_TOKEN, type Stack, startStack } from './support/stack.js';
 
@@ -12,8 +12,6 @@ let stack: Stack;
 /** Only counts and observes the requests here; every failure comes from the emulator itself. */
 let gateway: Gateway;
 let anna: Client;
-
-const HOUR = 3_600_000;
 
 beforeAll(async () => {
   stack = await startStack({
@@ -36,7 +34,8 @@ const { create, operation, queue, attempts, makeDue, expireLease, ...seen } = ex
   stack,
   client: anna,
 }));
-const { view, confirmed, executions, received } = seen;
+const { view, confirmed, executions, received, inbox, outgoing } = seen;
+const { control, turnOn, withholdEvents, releaseEvents: release } = seen;
 
 const defaults = loadConfig({
   DATABASE_URL: 'postgres://unused',
@@ -52,51 +51,8 @@ const deliver = (over: Partial<typeof defaults> = {}) =>
     random: () => 0.5,
   });
 
-type Mode = { kind: string; enabled: boolean; remaining: number | null; params: object };
-async function control(method: string, kind = '', body?: unknown) {
-  return readReply(
-    await fetch(`${stack.emulatorUrl}/control/failure-modes${kind && `/${kind}`}`, {
-      method,
-      headers: { 'content-type': 'application/json' },
-      body: typeof body === 'string' ? body : JSON.stringify(body),
-    }),
-  );
-}
-async function turnOn(kind: string, remaining: number | null, params?: object) {
-  const reply = await control('PUT', kind, { enabled: true, remaining, params });
-  expect(reply.status, kind).toBe(200);
-  expect(reply.body).toEqual({ kind, enabled: true, remaining, params: params ?? {} });
-}
 const modes = async () => (await control('GET')).body as Mode[];
 const mode = async (kind: string) => (await modes()).find((m) => m.kind === kind);
-
-/** No event of the next operation reaches the application until `release`. */
-async function withholdEvents() {
-  await turnOn('reorder_events', 1); // "running" waits for the result
-  await turnOn('delay_event', 1, { ms: HOUR }); // and the result waits for an hour
-}
-const release = (id: string) =>
-  stack.emulatorDb.query(
-    'UPDATE outgoing_events SET next_attempt_at = now() WHERE operation_id = $1',
-    [id],
-  );
-const outgoing = async (id: string) =>
-  (
-    await stack.emulatorDb.query(
-      'SELECT * FROM outgoing_events WHERE operation_id = $1 ORDER BY version',
-      [id],
-    )
-  ).rows;
-/** What the application has recorded about the events of the operation, unreadable ones too. */
-const inbox = async (id: string) =>
-  (
-    await stack.appOwnerDb.query(
-      `SELECT event_id, disposition, reason, convert_from(raw_body, 'UTF8') AS body
-       FROM inbox_events WHERE position(convert_to($1, 'UTF8') IN raw_body) > 0
-       ORDER BY received_at, id`,
-      [id],
-    )
-  ).rows;
 const inboxOf = async (id: string, count: number) => {
   await expect.poll(async () => (await inbox(id)).length, { timeout: 10_000 }).toBe(count);
   return (await inbox(id)).map((e) => [/"version":\d/.exec(e.body)?.[0].at(-1), e.disposition]);
