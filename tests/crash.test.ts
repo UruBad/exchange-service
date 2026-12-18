@@ -128,6 +128,24 @@ describe('T-11: SIGKILL worker', () => {
   });
 });
 
+test('SIGKILL worker, итог принёс обратный вызов: новый worker помечает попытку прерванной', async () => {
+  const ids = await create();
+  proxy.holdResponse();
+  const worker = await startWorker();
+  await proxy.waitHeld();
+  await worker.kill('SIGKILL');
+  await confirmed(ids.task);
+  proxy.release();
+  expect(await queue(ids.operation)).toBeUndefined();
+  expect(await outcomes(ids)).toEqual(['in_flight']);
+  const before = await operation(ids.operation);
+
+  await startWorker();
+  await expect.poll(() => outcomes(ids)).toEqual(['abandoned']);
+  expect(await operation(ids.operation)).toEqual(before);
+  await executedOnce(ids, 1);
+});
+
 test('T-18b: SIGKILL эмулятора после исполнения, до ответа: то же, одно исполнение', async () => {
   const ids = await create();
   await withholdEvents();

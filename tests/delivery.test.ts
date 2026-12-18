@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { loadConfig } from '../apps/api/src/config.js';
 import { withTx } from '../apps/api/src/db/tx.js';
 import { nextDelayMs } from '../apps/api/src/exchange/backoff.js';
-import { deliverOnce } from '../apps/api/src/exchange/deliver.js';
+import { abandonLostAttempts, deliverOnce } from '../apps/api/src/exchange/deliver.js';
 import { ExternalClient } from '../apps/api/src/exchange/external-client.js';
 import { type Client, loginAs } from './support/client.js';
 import { exchangeOf, type Ids, type Item } from './support/exchange.js';
@@ -639,6 +639,67 @@ describe('аренда потеряна', () => {
     expect((await operation(id)).delivery).toBe('accepted');
     await confirmed(task);
     expect(await executions(task)).toHaveLength(1);
+  });
+
+  describe('попытка умершего отправителя', () => {
+    const { leaseMs } = defaults;
+    const sweep = () => abandonLostAttempts({ pool: stack.appDb, delivery: { leaseMs } });
+    /** The attempt began one second more than a lease ago; its lease itself is not touched. */
+    const makeOld = (id: string) =>
+      stack.appOwnerDb.query(
+        `UPDATE delivery_attempts SET started_at = now() - $2 * interval '1 millisecond'
+         WHERE operation_id = $1`,
+        [id, leaseMs + 1000],
+      );
+    const state = async (id: string) => {
+      const { due_in: _due, ...queued } = (await queue(id)) ?? {};
+      return { op: await operation(id), queued, history: await history(id) };
+    };
+
+    test('итог принёс обратный вызов: старше аренды помечается, поздний ответ принят', async () => {
+      const { task, operation: id } = await create();
+      const { call, done } = await held();
+      const real = await call.forward();
+      await confirmed(task);
+      expect(await queue(id)).toBeUndefined();
+      const before = await state(id);
+      await sweep();
+      expect(await attempts(id)).toMatchObject([{ outcome: 'in_flight' }]); // may still be answered
+
+      await makeOld(id);
+      await sweep();
+      const [attempt] = await attempts(id);
+      expect(attempt).toMatchObject({ outcome: 'abandoned', code: null });
+      expect(attempt.finished_at).toBeInstanceOf(Date);
+      expect(await state(id)).toEqual(before);
+
+      call.answer(real.status, real.body);
+      expect(await done).toBe('sent');
+      expect(await attempts(id)).toMatchObject([{ outcome: 'delivered', code: '202' }]);
+      expect((await view(task)).status.text).toBe('Выполнено');
+    });
+
+    test('действующая аренда: не тронута; после её конца помечена, лимит считается верно', async () => {
+      const { operation: id } = await create();
+      const { call, done } = await held({ maxAttempts: 1 });
+      await makeOld(id);
+      const before = await state(id);
+      await sweep();
+      expect(await attempts(id)).toMatchObject([{ outcome: 'in_flight', finished_at: null }]);
+      expect(await state(id)).toEqual(before);
+
+      await expireLease(id);
+      const expired = await state(id);
+      await sweep();
+      expect(await attempts(id)).toMatchObject([{ outcome: 'abandoned' }]);
+      expect(await state(id)).toEqual(expired);
+
+      // the claim finds the attempt labelled already and must still know that it was interrupted
+      expect(await deliver({ maxAttempts: 1 })).toBe('exhausted');
+      expect((await operation(id)).delivery_reason).toContain('прервана');
+      call.answer(500, '');
+      await done;
+    });
   });
 });
 

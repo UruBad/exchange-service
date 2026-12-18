@@ -95,6 +95,8 @@ CREATE TABLE delivery_attempts (
   response_excerpt text,
   UNIQUE (operation_id, number)
 );
+CREATE INDEX delivery_attempts_in_flight_idx ON delivery_attempts (started_at)
+  WHERE outcome = 'in_flight';
 
 CREATE TABLE inbox_events (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),

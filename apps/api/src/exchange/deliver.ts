@@ -54,6 +54,31 @@ export async function deliverOnce(deps: DeliverDeps): Promise<'sent' | 'idle' | 
   return 'sent';
 }
 
+/**
+ * Labels attempts whose sender is gone. The claim does it for an operation that is sent again, but
+ * one settled by a callback is never claimed, and its attempt would look "in flight" for ever.
+ * Only a label: a late answer replaces it, as it does for an attempt abandoned by the claim.
+ */
+export async function abandonLostAttempts({
+  pool,
+  delivery,
+}: {
+  pool: Pool;
+  delivery: Pick<DeliveryConfig, 'leaseMs'>;
+}): Promise<void> {
+  await pool.query(
+    `UPDATE delivery_attempts SET outcome = 'abandoned', finished_at = clock_timestamp()
+     WHERE attempt_id IN (
+       SELECT a.attempt_id FROM delivery_attempts a
+       WHERE a.outcome = 'in_flight'
+         AND a.started_at <= clock_timestamp() - $1 * interval '1 millisecond'
+         AND NOT EXISTS (SELECT FROM outbox b WHERE b.lease_token = a.attempt_id
+                         AND b.operation_id = a.operation_id AND b.lease_until > clock_timestamp())
+       FOR UPDATE OF a SKIP LOCKED)`,
+    [delivery.leaseMs],
+  );
+}
+
 async function claimNext(deps: DeliverDeps): Promise<Claim | 'idle' | 'exhausted'> {
   for (;;) {
     const claim = await withTx(deps.pool, (tx) => tryClaim(tx, deps));
@@ -88,14 +113,20 @@ async function tryClaim(
   const queued = rows[0];
   if (!op || !queued?.due) return 'lost';
 
-  const { rowCount: abandoned } = await tx.query(
+  await tx.query(
     `UPDATE delivery_attempts SET outcome = 'abandoned', finished_at = clock_timestamp()
      WHERE operation_id = $1 AND outcome = 'in_flight'`,
     [op.id],
   );
   if (queued.attempts_in_cycle >= cfg.maxAttempts) {
-    // Without an interrupted attempt the limit was lowered during the pause: the last error is known.
-    const last = abandoned ? 'Последняя прервана, её исход неизвестен' : op.delivery_reason;
+    // The sweep may have labelled the attempt before. If the last one was not interrupted, the
+    // limit was lowered during the pause and the last error is known.
+    const { rows: previous } = await tx.query<{ outcome: string }>(
+      `SELECT outcome FROM delivery_attempts WHERE operation_id = $1 ORDER BY number DESC LIMIT 1`,
+      [op.id],
+    );
+    const interrupted = previous[0]?.outcome === 'abandoned';
+    const last = interrupted ? 'Последняя прервана, её исход неизвестен' : op.delivery_reason;
     const reason = `${spent(queued.attempts_in_cycle)}. ${last ?? 'Исход неизвестен'}`;
     await changeDelivery(tx, op, 'needs_help', reason);
     return 'exhausted';
