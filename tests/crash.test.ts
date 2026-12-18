@@ -317,9 +317,12 @@ describe('SIGKILL api', () => {
       expect((await view(ids.task)).status.text).toBe('Выполнено');
       await executedOnce(ids, 1);
     } finally {
-      await stack.killEmulator();
-      await stack.startEmulator();
-      await callbacks.close();
+      try {
+        await stack.killEmulator();
+        await stack.startEmulator();
+      } finally {
+        await callbacks.close();
+      }
     }
   });
 });
@@ -387,14 +390,9 @@ test('БД приложения пропала во время отправки:
   await expect.poll(async () => (await anna.get('/api/tasks')).status).toBe(200);
   const again = await anna.post('/api/tasks', input); // the same key: the form was not lost
   expect(again.status).toBe(201);
-  await confirmed((again.body as { id: string }).id);
+  const late = (again.body as { id: string }).id;
+  await confirmed(late);
   await expect.poll(succeeded, { timeout: 60_000, interval: 200 }).toBe(TASKS);
-  const { rows } = await stack.emulatorDb.query(
-    `SELECT count(*)::int AS executions, count(DISTINCT reference)::int AS tasks
-     FROM executions WHERE reference = ANY($1)`,
-    [ids.map((i) => i.task)],
-  );
-  expect(rows).toEqual([{ executions: TASKS, tasks: TASKS }]);
 
   expect(worker.alive()).toBe(true);
   expect(stack.apiProcess()).toMatchObject({ pid: apiPid, alive: true });
@@ -403,4 +401,11 @@ test('БД приложения пропала во время отправки:
   // its outcome: it did strike while deliveries were running.
   await worker.kill('SIGTERM');
   expect(await count(interrupted)).toBeGreaterThanOrEqual(1);
+
+  // nothing more can be sent, and the emulator has executed everything it was sent
+  const references = [late, ...ids.map((i) => i.task)].sort();
+  const ours = (all: string[]) => all.filter((r) => references.includes(r));
+  const record = await emulator.emulatorRecord();
+  expect(ours(record.operations), 'операции по reference').toEqual(references);
+  expect(ours(record.executions), 'исполнения по reference').toEqual(references);
 });

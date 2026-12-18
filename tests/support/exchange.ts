@@ -60,6 +60,29 @@ export function exchangeOf(env: () => { stack: Stack; client: Client }) {
          ORDER BY received_at, id`,
         id,
       ),
+    /**
+     * The references of all operations and of all executions in the emulator, read when it has
+     * nothing left to execute: only then can a second execution no longer come. No filter by
+     * operation_id: a repeat under another id must show.
+     */
+    async emulatorRecord(timeout = 15_000) {
+      const { emulatorDb } = env().stack;
+      const unfinished = async () =>
+        (
+          await emulatorDb.query(
+            `SELECT operation_id, status FROM operations WHERE status IN ('accepted', 'running')`,
+          )
+        ).rows;
+      await expect.poll(unfinished, { timeout }).toEqual([]);
+      const references = async (table: 'operations' | 'executions') =>
+        (await emulatorDb.query<{ reference: string }>(`SELECT reference FROM ${table}`)).rows
+          .map((r) => r.reference)
+          .sort();
+      return {
+        operations: await references('operations'),
+        executions: await references('executions'),
+      };
+    },
     async create(object_code = 'OBJ-1001'): Promise<Ids> {
       const reply = await env().client.post('/api/tasks', {
         idempotency_key: randomUUID(),

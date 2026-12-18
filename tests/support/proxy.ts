@@ -21,6 +21,7 @@ export async function startProxy(targetUrl: string) {
   let waiting: (() => void)[] = [];
 
   const isHeld = (link: Link) => link.held.request.length + link.held.response.length > 0;
+  const opened = () => [...links].filter((link) => link.target).length;
   const held = () => [...links].filter(isHeld).length;
 
   function pass(link: Link, direction: Direction, bytes: Bytes) {
@@ -83,8 +84,18 @@ export async function startProxy(targetUrl: string) {
     /** Passes on what is held and holds nothing more. */
     release,
     /** Resolves when the bytes of at least one connection are held. */
-    async waitHeld() {
-      if (held() === 0) await new Promise<void>((ok) => waiting.push(ok));
+    async waitHeld(timeoutMs = 10_000) {
+      if (held() > 0) return;
+      await new Promise<void>((ok, fail) => {
+        const timer = setTimeout(() => {
+          const state = { holding, connections: links.size, toTarget: opened(), target: targetUrl };
+          fail(new Error(`nothing held after ${timeoutMs} ms: ${JSON.stringify(state)}`));
+        }, timeoutMs);
+        waiting.push(() => {
+          clearTimeout(timer);
+          ok();
+        });
+      });
     },
     /** Connections whose bytes are held; 0 again once the killed side is known to be gone. */
     held,

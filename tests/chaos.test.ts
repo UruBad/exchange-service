@@ -45,7 +45,7 @@ function randomFrom(seed: number) {
 
 let stack: Stack;
 let anna: Client;
-const { create, turnOn } = exchangeOf(() => ({ stack, client: anna }));
+const { create, turnOn, emulatorRecord } = exchangeOf(() => ({ stack, client: anna }));
 
 beforeAll(async () => {
   stack = await startStack({ emulatorEnv: EMULATOR });
@@ -63,10 +63,13 @@ test(`хаос ${SECONDS} с: ни одно из ${TASKS} заданий не п
   const kills = { worker: 0, emulator: 0 };
   let worker: Proc = await stack.spawnWorker(WORKER);
 
+  let over = false; // something failed: nobody may start a process any more
+
   /** Each victim has its own generator, so that one does not change the other's schedule. */
   async function torment(
     victim: keyof typeof kills,
     seed: number,
+    state: () => { alive: boolean; output: string },
     kill: () => Promise<void>,
     start: () => Promise<void>,
   ) {
@@ -76,9 +79,13 @@ test(`хаос ${SECONDS} с: ни одно из ${TASKS} заданий не п
       const pause = random(0, 1000);
       if (Date.now() + life >= end) return; // the victim is running and stays so
       await sleep(life);
+      if (over) return;
+      const { alive, output } = state();
+      if (!alive) throw new Error(`${victim} died by itself:\n${output}`);
       await kill();
       kills[victim] += 1;
       await sleep(pause);
+      if (over) return;
       await start();
     }
   }
@@ -89,15 +96,17 @@ test(`хаос ${SECONDS} с: ни одно из ${TASKS} заданий не п
     const started = Date.now();
     for (let i = 0; i < TASKS; i++) {
       await sleep(Math.max(0, started + i * every - Date.now()));
+      if (over) return;
       created.push((await create()).task);
     }
   }
 
-  await Promise.all([
+  const running = [
     createTasks(),
     torment(
       'worker',
       SEED,
+      () => ({ alive: worker.alive(), output: worker.output() }),
       () => worker.kill('SIGKILL'),
       async () => {
         worker = await stack.spawnWorker(WORKER);
@@ -106,10 +115,17 @@ test(`хаос ${SECONDS} с: ни одно из ${TASKS} заданий не п
     torment(
       'emulator',
       SEED + 1,
+      () => stack.emulatorProcess(),
       () => stack.killEmulator(),
       () => stack.startEmulator(),
     ),
-  ]);
+  ];
+  try {
+    await Promise.all(running);
+  } finally {
+    over = true;
+    await Promise.allSettled(running); // before the stack is stopped
+  }
 
   const stopped = Date.now();
   const states = async () =>
@@ -124,6 +140,8 @@ test(`хаос ${SECONDS} с: ни одно из ${TASKS} заданий не п
   const unfinished = async () => (await states()).filter((s) => s.execution !== 'succeeded');
   while ((await unfinished()).length > 0 && Date.now() - stopped < DRAIN_MS) await sleep(200);
   const drainedIn = Date.now() - stopped;
+  expect(worker.alive(), worker.output()).toBe(true);
+  expect(stack.emulatorProcess()).toMatchObject({ alive: true });
   await worker.kill('SIGTERM'); // the answers on the way are recorded
 
   const one = async (sql: string, db = stack.appOwnerDb) => (await db.query(sql)).rows[0];
@@ -157,15 +175,10 @@ test(`хаос ${SECONDS} с: ни одно из ${TASKS} заданий не п
   ).toEqual([]);
   expect(left, 'не завершены').toEqual([]);
 
-  // by reference: a changed operation_id could not hide a second execution
-  const { rows: executions } = await stack.emulatorDb.query<{ reference: string; n: number }>(
-    'SELECT reference, count(*)::int AS n FROM executions GROUP BY reference',
-  );
-  expect(
-    executions.filter((e) => e.n !== 1),
-    'исполнены дважды',
-  ).toEqual([]);
-  expect(executions.map((e) => e.reference).sort()).toEqual([...created].sort());
+  // The worker is stopped, so nothing more is sent; what was sent may still have to be executed.
+  const record = await emulatorRecord();
+  expect(record.operations, 'операции по reference').toEqual([...created].sort());
+  expect(record.executions, 'исполнения по reference').toEqual([...created].sort());
 
   // without these the run would have proved nothing
   expect(kills.worker).toBeGreaterThan(0);
