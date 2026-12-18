@@ -17,11 +17,11 @@ import type { Disposition } from '../exchange/fact.js';
 import { lockOperation, type OperationRow } from '../exchange/lock.js';
 import { isDatabaseUnavailable } from '../http/error.filter.js';
 import { allowedActions, type Command } from './allowed.js';
-import type { BatchItem, CommandInput, ReasonedInput } from './input.js';
+import type { BatchItem, CommandInput, ReasonedInput, ReleaseInput } from './input.js';
 import { actorName, SYSTEM } from './names.js';
 import {
-  HAS_DISCREPANCY_SQL,
   MESSAGE_OPERATION_SQL,
+  OPEN_DISCREPANCIES_SQL,
   readCard,
   readDiscrepancies,
   readMessages,
@@ -33,7 +33,9 @@ export type Done = { current: Card };
 export type StateAnswer = Done & { outcome: Disposition | 'not_found' };
 export type BatchResult =
   | { id: string; ok: true; row_version: number }
-  | { id: string; ok: false; code: string; message: string };
+  | { id: string; ok: false; code: string; message: string; row_version?: number };
+/** `seen_discrepancies` is there for a release only. */
+type RunInput = CommandInput & Partial<Pick<ReleaseInput, 'seen_discrepancies'>>;
 
 type Change = Pick<AuditRecord, 'before' | 'after'>;
 /** Changes the delivery or the control of a locked operation; never the fact of execution. */
@@ -58,6 +60,8 @@ async function stale(
   id: string,
   current: unknown,
   changedAt: Date,
+  /** Older records are about something else. */
+  since: Date | null = null,
 ) {
   const { rows } = await tx.query<{
     at: Date;
@@ -67,8 +71,9 @@ async function stale(
     `SELECT l.at, l.actor_name, u.name AS user_name
      FROM audit_log l LEFT JOIN users u ON u.id = l.actor_id
      WHERE l.entity = $1 AND l.entity_id = $2 ${entity === 'operation' ? `AND ${SIGNS_CHANGED}` : ''}
+       AND ($3::timestamptz IS NULL OR l.at >= $3)
      ORDER BY l.id DESC LIMIT 1`,
-    [entity, id],
+    [entity, id, since],
   );
   const name = rows[0] ? actorName(rows[0]) : SYSTEM;
   return new ConflictException({
@@ -180,25 +185,51 @@ export class OperatorActions {
     this.client = new ExternalClient({ url, token, timeoutMs: delivery.sendTimeoutMs });
   }
 
-  /** The lock, the version, the rules, the change and its records: one transaction. */
-  run(userId: string, id: string, command: Command, input: CommandInput): Promise<Done> {
+  async run(userId: string, id: string, command: Command, input: RunInput): Promise<Done> {
+    return { current: (await this.change(userId, id, command, input, readCard)) as Card };
+  }
+
+  /**
+   * The lock, the version, the rules, the change and its records: one transaction. `show` reads
+   * the fresh state, for the answer and for a refusal.
+   */
+  private change<T>(
+    userId: string,
+    id: string,
+    command: Command,
+    input: RunInput,
+    show: (tx: PoolClient, id: string) => Promise<T>,
+  ): Promise<T> {
     return withTx(this.pool, async (tx) => {
       const op = await lockOperation(tx, id);
       if (!op) throw notFound('Операция не найдена');
-      const { rows } = await tx.query<{ has_discrepancy: boolean; updated_at: Date }>(
-        `SELECT ${HAS_DISCREPANCY_SQL} AS has_discrepancy, o.updated_at
+      const { rows } = await tx.query<{ open_discrepancies: string[]; updated_at: Date }>(
+        `SELECT ${OPEN_DISCREPANCIES_SQL} AS open_discrepancies, o.updated_at
          FROM operations o WHERE o.id = $1`,
         [id],
       );
-      const { has_discrepancy, updated_at } = rows[0] as (typeof rows)[0];
+      const { open_discrepancies, updated_at } = rows[0] as (typeof rows)[0];
       if (Number(op.row_version) !== input.row_version) {
-        throw await stale(tx, 'operation', id, await readCard(tx, id), updated_at);
+        throw await stale(tx, 'operation', id, await show(tx, id), updated_at);
       }
-      if (!allowedActions({ ...op, has_discrepancy }).includes(command)) {
-        throw notAllowed(await readCard(tx, id));
+      // The version follows the three signs, so a discrepancy opens without raising it. A release
+      // would hide one that the operator has not seen, and for good.
+      const unseen =
+        input.seen_discrepancies &&
+        open_discrepancies.findLast((open) => !input.seen_discrepancies?.includes(open));
+      if (unseen) {
+        const { rows: opened } = await tx.query<{ opened_at: Date }>(
+          'SELECT opened_at FROM discrepancies WHERE id = $1',
+          [unseen],
+        );
+        const at = (opened[0] as { opened_at: Date }).opened_at;
+        throw await stale(tx, 'discrepancy', unseen, await show(tx, id), at, at);
+      }
+      if (!allowedActions({ ...op, open_discrepancies }).includes(command)) {
+        throw notAllowed(await show(tx, id));
       }
       const { event, otherwise, apply } = EFFECTS[command];
-      const change = await apply?.(tx, op, input.reason);
+      const signs = await apply?.(tx, op, input.reason);
       await record(tx, {
         command,
         userId,
@@ -209,24 +240,41 @@ export class OperatorActions {
         reason: input.reason,
         event,
         otherwise,
-        ...change,
+        ...signs,
       });
-      return { current: (await readCard(tx, id)) as Card };
+      return show(tx, id);
     });
   }
 
-  /** Each item in a transaction of its own; whatever happens to one, the others are tried. */
+  /**
+   * Each item in a transaction of its own; whatever happens to one, the others are tried. Only a
+   * database that is away ends the batch: every other item would wait for it in vain.
+   */
   async retryBatch(userId: string, items: BatchItem[]): Promise<{ results: BatchResult[] }> {
     const results: BatchResult[] = [];
+    let stopped = false;
     for (const { id, row_version } of items) {
+      if (stopped) {
+        results.push({ id, ok: false, ...NOT_RUN });
+        continue;
+      }
+      const input = { row_version, reason: null };
       try {
-        const { current } = await this.run(userId, id, 'retry', { row_version, reason: null });
-        results.push({ id, ok: true, row_version: current.row_version });
+        results.push({ id, ok: true, ...(await this.change(userId, id, 'retry', input, version)) });
       } catch (err) {
         results.push({ id, ok: false, ...failure(id, err) });
+        // one connection lost or one row locked for too long looks the same, so ask
+        stopped = isDatabaseUnavailable(err) && !(await this.databaseAnswers());
       }
     }
     return { results };
+  }
+
+  private databaseAnswers(): Promise<boolean> {
+    return this.pool.query('SELECT 1').then(
+      () => true,
+      () => false,
+    );
   }
 
   /**
@@ -244,6 +292,19 @@ export class OperatorActions {
       let outcome: StateAnswer['outcome'] | 'failed';
       if (answer.kind === 'fact') {
         outcome = await applyFact(tx, op, answer.fact, { source: 'state_query', actor });
+        if (outcome === 'duplicate') {
+          // applyFact leaves no record of a repeat; without one this looks like a lost answer
+          const { version } = answer.fact;
+          await writeAudit(tx, {
+            actor,
+            entity: 'operation',
+            entityId: id,
+            event: 'state_unchanged',
+            operationId: id,
+            source: 'state_query',
+            reason: `Состояние во внешней системе не изменилось: версия ${version}`,
+          });
+        }
       } else {
         outcome = answer.kind === 'not_found' ? 'not_found' : 'failed';
         await writeAudit(tx, {
@@ -344,13 +405,27 @@ export class OperatorActions {
   }
 }
 
+const NOT_RUN = { code: 'NOT_RUN', message: 'Не выполнялась: сервис временно недоступен' };
+
+type Version = { row_version: number };
+/** All that a batch shows of an operation. */
+async function version(tx: PoolClient, id: string): Promise<Version> {
+  const { rows } = await tx.query<Version>(
+    'SELECT row_version::int AS row_version FROM operations WHERE id = $1',
+    [id],
+  );
+  return rows[0] as Version;
+}
+
 /** What one item of a batch tells about its failure: the same code as the single command. */
-function failure(id: string, err: unknown): { code: string; message: string } {
+function failure(id: string, err: unknown): { code: string; message: string } & Partial<Version> {
   if (err instanceof HttpException) {
-    const { current: _, ...told } = err.getResponse() as { code: string; message: string } & {
-      current?: unknown;
+    const { current, ...told } = err.getResponse() as {
+      code: string;
+      message: string;
+      current?: Version;
     };
-    return told;
+    return { ...told, ...current };
   }
   console.error(
     JSON.stringify({

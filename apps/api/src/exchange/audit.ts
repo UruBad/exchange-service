@@ -13,6 +13,7 @@ export type AuditEvent =
   | 'fact_conflict'
   | 'retry_requested'
   | 'state_requested'
+  | 'state_unchanged'
   | 'state_not_found'
   | 'state_query_failed'
   | 'control_released'

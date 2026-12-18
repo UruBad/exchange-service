@@ -75,12 +75,14 @@ type QueueItem = {
   reason: string;
   since: string;
   recommended_action: string;
+  open_discrepancies: string[];
   row_version: number;
 };
 type Card = Fields & {
   id: string;
   row_version: number;
   allowed_actions: Command[];
+  open_discrepancies: string[];
   attempts: Fields[];
   events: Fields[];
   actions: Fields[];
@@ -97,12 +99,23 @@ const card = async (id: string) => {
   expect(reply.status).toBe(200);
   return body<Card>(reply);
 };
-/** The whole request in the operator's hands; `row_version` is what the screen has shown. */
-const send = (who: Client, id: string, command: Command, row_version: number, reason?: string) =>
-  who.post(`/api/operator/operations/${id}/${command}`, { row_version, reason });
-/** The same with the version of this moment. */
+/** The whole request in the operator's hands: `row_version` and `seen` are what the screen shows. */
+const send = (
+  who: Client,
+  id: string,
+  command: Command,
+  row_version: number,
+  reason?: string,
+  seen: string[] = [],
+) =>
+  who.post(`/api/operator/operations/${id}/${command}`, {
+    row_version,
+    reason,
+    ...(command === 'release' && { seen_discrepancies: seen }),
+  });
+/** The same from a screen that shows this moment. */
 const act = async (who: Client, id: string, command: Command, reason?: string) =>
-  send(who, id, command, await versionOf(id), reason);
+  send(who, id, command, await versionOf(id), reason, (await card(id)).open_discrepancies);
 const code = (reply: Reply) => [reply.status, body(reply).code];
 
 /** All pages of the queue. */
@@ -256,6 +269,7 @@ const COMMANDS: Command[] = ['retry', 'query-state', 'release', 'return'];
 describe('права', () => {
   const ID = randomUUID();
   const valid = { row_version: 1, reason: 'проверка' };
+  const inputOf = (c: Command) => (c === 'release' ? { ...valid, seen_discrepancies: [] } : valid);
   const routes: [string, string, unknown?][] = [
     ['GET', '/api/operator/queue'],
     ['GET', '/api/operator/operations'],
@@ -263,7 +277,7 @@ describe('права', () => {
     ...COMMANDS.map((c): [string, string, unknown] => [
       'POST',
       `/api/operator/operations/${ID}/${c}`,
-      valid,
+      inputOf(c),
     ]),
     [
       'POST',
@@ -331,7 +345,11 @@ describe('поля запроса', () => {
     ];
     for (const target of targets) {
       const post = (reason: unknown) =>
-        olga.post(`/api/operator/${target}`, { row_version: 1, reason });
+        olga.post(`/api/operator/${target}`, {
+          row_version: 1,
+          reason,
+          ...(target.endsWith('/release') && { seen_discrepancies: [found.id] }),
+        });
       for (const empty of [undefined, null, '', ' \n\t ']) {
         expect(code(await post(empty)), target).toEqual([400, 'REASON_REQUIRED']);
       }
@@ -543,7 +561,9 @@ describe('что разрешено', () => {
             expect((await card(await make())).allowed_actions, name).toEqual(expected);
             for (const command of COMMANDS) {
               if (command === 'query-state' && seen > 3) continue; // always allowed, slow to ask
-              const reply = await send(olga, await make(), command, 1, 'проверка');
+              const id = await make();
+              const shown = problem ? [(await discrepancy(id, 'contradiction')).id] : [];
+              const reply = await send(olga, id, command, 1, 'проверка', shown);
               const allowed = expected.includes(command);
               expect(reply.status, `${command} ${name}`).toBe(allowed ? 200 : 409);
               if (!allowed) expect(body(reply).code).toBe('NOT_ALLOWED');
@@ -617,6 +637,123 @@ describe('снять с контроля и вернуть', () => {
         after: { control: 'active', released_reason: null },
       },
     ]);
+  });
+
+  describe('расхождение, которого оператор не видел', () => {
+    const RUNNING = { delivery: 'accepted', execution: 'running', external_version: 2 };
+    /** Our version with other content: a contradiction, while the version of the row stays. */
+    const contradict = (id: string) => () => callback(id, 2);
+    const release = (id: string, seen: string[]) => () =>
+      send(olga, id, 'release', 1, 'подождём', seen);
+    const inQueue = async (id: string) => (await queued(id)).map((i) => i.id).sort();
+
+    /** Refused with the fresh card; nothing is changed or recorded about the operation. */
+    async function refused(reply: Reply, id: string, who: string, at: Date) {
+      expect(code(reply)).toEqual([409, 'STALE']);
+      expect(body(reply)).toMatchObject({
+        message: `Запись уже изменил(а) ${who}`,
+        changed_by: who,
+        changed_at: at.toISOString(),
+      });
+      expect(body(reply).current).toEqual(await card(id));
+      expect(await operation(id)).toMatchObject({ control: 'active', row_version: '1' });
+      expect((await records(id)).actions).toEqual([]);
+    }
+
+    test('противоречие открылось после чтения: 409; со свежим списком снимается', async () => {
+      const id = await seed(RUNNING);
+      const overdue = await disagree(id, 'result_overdue');
+      const shown = await card(id);
+      expect(shown.open_discrepancies).toEqual([overdue.id]);
+      expect((await contradict(id)()).status).toBe(200);
+      expect(await versionOf(id)).toBe(shown.row_version);
+
+      const found = await discrepancy(id, 'contradiction');
+      const reply = await release(id, shown.open_discrepancies)();
+      await refused(reply, id, 'Система', found.opened_at);
+      expect(await inQueue(id)).toEqual([overdue.id, found.id].sort());
+
+      const fresh = body<{ current: Card }>(reply).current.open_discrepancies;
+      expect(fresh).toEqual([overdue.id, found.id]);
+      expect(
+        (
+          await release(
+            id,
+            fresh.map((x) => x.toUpperCase()),
+          )()
+        ).status,
+      ).toBe(200);
+      expect(await inQueue(id)).toEqual([]);
+    });
+
+    test('другой вид, и при «нужна помощь»: имя и время из записи об открытии', async () => {
+      const id = await seed(NEEDS_HELP);
+      const write = async (entity: string, name: string, at: string) =>
+        (
+          await sql(
+            `INSERT INTO audit_log (at, actor_kind, actor_name, entity, entity_id, action)
+             VALUES (${at}, 'system', $2, 'discrepancy', $1, 'проверка') RETURNING at`,
+            [entity, name],
+          )
+        )[0].at as Date;
+      const found = await disagree(id, 'missing_externally');
+      // closed and opened again: the record of the closing does not tell who opened it
+      await write(found.id, 'callback', `now() - interval '1 hour'`);
+      await refused(await release(id, [])(), id, 'Система', found.opened_at);
+      const at = await write(found.id, 'reconciler', 'clock_timestamp()');
+      await refused(await release(id, [randomUUID()])(), id, 'Сверка', at);
+      expect((await queued(id)).map((i) => i.open_discrepancies)).toEqual([[found.id], [found.id]]);
+    });
+
+    test('закрытое тем временем не мешает, если снять ещё можно', async () => {
+      const id = await seed(RUNNING);
+      const [a, b] = [await disagree(id, 'result_overdue'), await disagree(id, 'contradiction')];
+      await close(oleg, 'discrepancies', a.id);
+      expect((await release(id, [a.id, b.id])()).status).toBe(200);
+
+      const other = await seed(RUNNING);
+      const only = await disagree(other, 'result_overdue');
+      await close(oleg, 'discrepancies', only.id);
+      expect(code(await release(other, [only.id])())).toEqual([409, 'NOT_ALLOWED']);
+    });
+
+    test('обратный вызов в тот же момент, оба порядка: противоречие всегда в очереди', async () => {
+      for (const first of ['callback', 'release']) {
+        const id = await seed(RUNNING);
+        const overdue = await disagree(id, 'result_overdue');
+        const both = [contradict(id), release(id, [overdue.id])];
+        const replies = await inOrder(id, ...(first === 'callback' ? both : both.reverse()));
+        expect(replies.map((r) => r.status)).toEqual(
+          first === 'callback' ? [200, 409] : [200, 200],
+        );
+        const found = await discrepancy(id, 'contradiction');
+        if (first === 'callback')
+          await refused(replies[1] as Reply, id, 'Система', found.opened_at);
+        expect(found.status).toBe('open');
+        // released before it opened: the system has returned the operation
+        expect((await operation(id)).control).toBe('active');
+        expect(await inQueue(id)).toEqual([overdue.id, found.id].sort());
+      }
+    });
+
+    test('список обязателен: до 100 UUID, иначе 400', async () => {
+      const id = await seed(NEEDS_HELP);
+      const post = (input: Fields) =>
+        olga.post(`/api/operator/operations/${id}/release`, {
+          row_version: 1,
+          reason: 'р',
+          ...input,
+        });
+      const ids = (n: number) => Array.from({ length: n }, () => randomUUID());
+      for (const seen_discrepancies of [null, {}, 'x', ['x'], [1], [null], ids(101)]) {
+        expect(code(await post({ seen_discrepancies }))).toEqual([400, 'VALIDATION']);
+      }
+      expect(code(await post({}))).toEqual([400, 'VALIDATION']);
+      expect((await operation(id)).control).toBe('active');
+      expect((await post({ seen_discrepancies: ids(100) })).status).toBe(200);
+      const extra = { row_version: 2, reason: 'р', seen_discrepancies: [] };
+      expect((await olga.post(`/api/operator/operations/${id}/return`, extra)).status).toBe(400);
+    });
   });
 
   test('T-09: ни одно действие не пишет факт исполнения', async () => {
@@ -751,6 +888,12 @@ describe('запросить состояние', () => {
     const before = await operation(id);
     expect(outcome(await queryState(id))).toEqual([200, 'duplicate']);
     expect(await operation(id)).toEqual(before);
+    const { history: after } = await records(id);
+    expect(after.slice(history.length)).toMatchObject([
+      { action: 'state_requested', name: OLGA },
+      { action: 'state_unchanged', name: OLGA, source: 'state_query' },
+    ]);
+    expect(after.at(-1)?.reason).toMatch(/не изменилось.*версия 3/);
   });
 
   test('потерянный ответ: нужна помощь, снята с контроля, запрос приносит результат', async () => {
@@ -925,6 +1068,86 @@ describe('групповой повтор', () => {
       { ok: true },
       { ok: true },
     ]);
+  });
+
+  test('карточка не читается: повтор не ждёт таблицу, нужную только ей', async () => {
+    const [good, stale, finished] = [
+      await seed(NEEDS_HELP),
+      await seed(NEEDS_HELP),
+      await seed({ delivery: 'accepted' }),
+    ];
+    await act(oleg, stale, 'release', 'не наше');
+    const reply = await withTx(stack.appOwnerDb, async (tx) => {
+      await tx.query('LOCK TABLE delivery_attempts IN ACCESS EXCLUSIVE MODE');
+      return batch([good, stale, finished].map((id) => ({ id, row_version: 1 })));
+    });
+    expect(body<{ results: Result[] }>(reply).results).toEqual([
+      { id: good, ok: true, row_version: 2 },
+      {
+        id: stale,
+        ok: false,
+        code: 'STALE',
+        message: `Запись уже изменил(а) ${OLEG}`,
+        changed_by: OLEG,
+        changed_at: expect.any(String),
+        row_version: 2,
+      },
+      {
+        id: finished,
+        ok: false,
+        code: 'NOT_ALLOWED',
+        message: expect.any(String),
+        row_version: 1,
+      },
+    ]);
+  });
+
+  /** Keeps `ids[1]` locked while the batch runs, until `during` is over. */
+  async function whileSecondIsLocked(ids: string[], during: (pending: Promise<Reply>) => unknown) {
+    const tx = await stack.appOwnerDb.connect();
+    tx.on('error', () => {}); // the test may stop the database
+    try {
+      await tx.query('BEGIN');
+      await tx.query('SELECT 1 FROM operations WHERE id = $1 FOR UPDATE', [ids[1]]);
+      const pending = batch(ids.map((id) => ({ id, row_version: 1 })));
+      await applicationIsBlocked(stack.appOwnerDb);
+      await during(pending);
+      return pending;
+    } finally {
+      tx.release(true);
+    }
+  }
+  const codes = (reply: Reply) =>
+    body<{ results: Result[] }>(reply).results.map((r) => r.code ?? 'ok');
+
+  test('одна операция занята дольше срока ответа БД: остальные исполнены', async () => {
+    const ids = [await seed(NEEDS_HELP), await seed(NEEDS_HELP), await seed(NEEDS_HELP)];
+    const reply = await whileSecondIsLocked(ids, (pending) => pending);
+    expect(codes(reply)).toEqual(['ok', 'UNAVAILABLE', 'ok']);
+  });
+
+  test('БД пропала посреди списка: остановка, у неисполненных свой итог', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push(await seed(NEEDS_HELP));
+    let reply: Reply;
+    try {
+      reply = await whileSecondIsLocked(ids, () => stack.stopDb('app'));
+    } finally {
+      await stack.startDb('app');
+    }
+    expect(reply.status).toBe(200);
+    expect(codes(reply)).toEqual(['ok', 'UNAVAILABLE', 'NOT_RUN', 'NOT_RUN', 'NOT_RUN']);
+    expect(body<{ results: Result[] }>(reply).results[4]).toEqual({
+      id: ids[4],
+      ok: false,
+      code: 'NOT_RUN',
+      message: expect.stringMatching(/не выполнял/i),
+    });
+    const states = await sql('SELECT delivery FROM operations WHERE id = ANY($1) ORDER BY id', [
+      ids.slice(1),
+    ]);
+    expect(states).toEqual(Array(4).fill({ delivery: 'needs_help' }));
+    await expect.poll(async () => (await olga.get('/api/operator/queue')).status).toBe(200);
   });
 
   test('неверный список: 400, ничего не исполнено; 100 операций можно', async () => {
@@ -1105,9 +1328,14 @@ describe('очередь проблем', () => {
       reason: NEEDS_HELP.delivery_reason,
       since: expect.stringMatching(/^\d{4}-.*Z$/),
       recommended_action: expect.any(String),
+      open_discrepancies: [],
       row_version: 1,
     });
-    expect(row(open.id)).toMatchObject({ type: 'discrepancy', operation_id: overdue });
+    expect(row(open.id)).toMatchObject({
+      type: 'discrepancy',
+      operation_id: overdue,
+      open_discrepancies: [open.id],
+    });
     expect(row(open.id)?.since).toBe(open.opened_at.toISOString());
     expect(row(lost.id)).toMatchObject({ type: 'inbox', operation_id: null, row_version: 1 });
     for (const id of [released, ...fine]) {
@@ -1157,6 +1385,34 @@ describe('очередь проблем', () => {
     });
     expect(paged.map((i) => i.id)).toEqual([...all.map((i) => i.id), ...added]);
     await sql(`UPDATE operations SET delivery = 'accepted' WHERE delivery = 'needs_help'`);
+  });
+
+  test('строки уходят и возвращаются между страницами: оставшиеся видны по одному разу', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      ids.push(
+        await seed({ ...NEEDS_HELP, delivery_changed_at: `2019-01-01T00:00:00.00000${i}Z` }),
+      );
+    }
+    const at = (i: number) => ids[i] as string;
+    const steps = [
+      async () => {
+        // pages hold two rows, so 0 and 1 have been shown
+        await act(olga, at(0), 'retry'); // gone, shown already
+        await act(olga, at(2), 'retry'); // gone, not shown yet
+        await act(olga, at(3), 'release', 'подождём');
+        await act(olga, at(8), 'release', 'подождём');
+      },
+      async () => {
+        await act(olga, at(3), 'return', 'пора'); // behind the cursor: only a new walk shows it
+        await act(olga, at(8), 'return', 'пора'); // ahead of it
+        await act(olga, at(4), 'release', 'подождём'); // shown already
+      },
+    ];
+    const walk = await wholeQueue('kind=operation&limit=2', async () => steps.shift()?.());
+    const mine = (items: QueueItem[]) => items.map((i) => ids.indexOf(i.id)).filter((i) => i >= 0);
+    expect(mine(walk)).toEqual([0, 1, 4, 5, 6, 7, 8, 9]);
+    expect(mine(await wholeQueue('kind=operation&limit=2'))).toEqual([1, 3, 5, 6, 7, 8, 9]);
   });
 
   test('один запрос к БД на страницу, сколько бы в ней ни было строк', async () => {
@@ -1217,6 +1473,44 @@ describe('очередь проблем', () => {
       await done;
     });
 
+    test('состояние запрошено, операции там нет: повторить с тем же ID, а не спрашивать снова', async () => {
+      for (const [status, text] of [
+        [200, '{'],
+        [409, '{}'],
+      ] as const) {
+        const { operation: id } = await create();
+        gateway.handle((call) => call.answer(status, text));
+        await deliver(1);
+        const event = await quarantine(id);
+        expect(await advice(id)).not.toMatch(REPEAT);
+        gateway.reset();
+        expect(body(await act(olga, id, 'query-state')).outcome).toBe('not_found');
+        const items = await queued(id);
+        expect(items.map((i) => i.id)).toEqual([id, event.id]);
+        for (const { recommended_action } of items) {
+          expect(recommended_action).toMatch(REPEAT);
+          expect(recommended_action).toMatch(/тем же ID/);
+          expect(recommended_action).not.toMatch(/запросите/i);
+        }
+
+        // sent again and unreadable again: the old answer says nothing about this attempt
+        await act(olga, id, 'retry');
+        gateway.handle((call) => call.answer(200, '{'));
+        await deliver(1);
+        for (const { recommended_action } of await queued(id)) {
+          expect(recommended_action).toMatch(/запросите состояние/i);
+        }
+      }
+    });
+
+    test('принятая операция, которой там нет: не повторять и не спрашивать снова', async () => {
+      const id = await seed({ delivery: 'accepted' });
+      await disagree(id, 'result_overdue');
+      expect(await advice(id)).toMatch(/запросите состояние/i);
+      expect(body(await act(olga, id, 'query-state')).outcome).toBe('not_found');
+      expect(await advice(id)).not.toMatch(/повторите|запросите/i);
+    });
+
     test('каждый вид расхождения', async () => {
       const kinds: DiscrepancyKind[] = [
         'missed_update',
@@ -1230,6 +1524,9 @@ describe('очередь проблем', () => {
         await disagree(id, kind);
         expect(await advice(id), kind).not.toMatch(REPEAT); // accepted is never sent again (A-09)
       }
+      const unknown = await disagree(randomUUID(), 'unknown_to_us');
+      expect(await advice(unknown.id)).toMatch(/выясните у владельца/i);
+      expect(await advice(unknown.id)).not.toMatch(REPEAT);
     });
   });
 });

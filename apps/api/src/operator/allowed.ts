@@ -8,8 +8,8 @@ export type Signs = {
   delivery: Delivery;
   execution: Execution;
   control: Control;
-  /** The operation has an open discrepancy of its own. */
-  has_discrepancy: boolean;
+  /** Ids of the open discrepancies of this operation. */
+  open_discrepancies: readonly string[];
 };
 
 const RULES: Record<Command, (op: Signs) => boolean> = {
@@ -21,7 +21,7 @@ const RULES: Record<Command, (op: Signs) => boolean> = {
     op.control === 'active' &&
     op.execution !== 'succeeded' &&
     op.execution !== 'failed' &&
-    (op.delivery === 'needs_help' || op.has_discrepancy),
+    (op.delivery === 'needs_help' || op.open_discrepancies.length > 0),
   return: (op) => op.control === 'released',
 };
 

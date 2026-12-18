@@ -21,6 +21,7 @@ import {
   parseOperationsQuery,
   parseQueueQuery,
   parseReasoned,
+  parseRelease,
 } from './input.js';
 import { getCard, listOperations } from './operations.js';
 import { listQueue } from './queue.js';
@@ -82,7 +83,7 @@ export class OperatorController {
   @Post('operations/:id/release')
   @HttpCode(200)
   release(@CurrentUser() user: AuthUser, @Param('id', ID) id: string, @Body() body: unknown) {
-    return this.actions.run(user.id, id, 'release', parseReasoned(body));
+    return this.actions.run(user.id, id, 'release', parseRelease(body));
   }
 
   @Post('operations/:id/return')

@@ -1,9 +1,11 @@
 import type { Pool } from 'pg';
 import type { DiscrepancyKind } from '../exchange/discrepancies.js';
+import type { Control, Delivery, Execution } from '../exchange/lock.js';
 import { cursorTime, toPage } from '../tasks/input.js';
 import { discrepancyAdvice, messageAdvice, operationAdvice } from './advice.js';
+import { allowedActions } from './allowed.js';
 import type { QueueKind, QueueQuery } from './input.js';
-import { MESSAGE_OPERATION_SQL } from './operations.js';
+import { MESSAGE_OPERATION_SQL, OPEN_DISCREPANCIES_SQL } from './operations.js';
 
 type Row = {
   type: QueueKind;
@@ -19,6 +21,13 @@ type Row = {
   kind: DiscrepancyKind | null;
   outcome: string | null;
   code: string | null;
+  open_discrepancies: string[];
+  /** The other side has answered "no such operation" since the event of this row. */
+  not_found: boolean;
+  /** The signs of the operation; null if it is not ours. */
+  delivery: Delivery | null;
+  execution: Execution;
+  control: Control;
 };
 
 export type QueueItem = {
@@ -28,8 +37,21 @@ export type QueueItem = {
   reason: string;
   since: Date;
   recommended_action: string;
+  /** Of the operation, for `seen_discrepancies` of a release; empty if it is not ours. */
+  open_discrepancies: string[];
   row_version: number;
 };
+
+/**
+ * The columns about the operation `o`, the same in every part. "Not found" counts only if it is
+ * later than the event of the row and than the last attempt, which may have brought the operation.
+ */
+const ABOUT_OPERATION = (since: string) => `${OPEN_DISCREPANCIES_SQL} AS open_discrepancies,
+  EXISTS (SELECT FROM audit_log l WHERE l.operation_id = o.id AND l.action = 'state_not_found'
+          AND l.at > GREATEST(${since},
+            (SELECT max(COALESCE(a.finished_at, a.started_at)) FROM delivery_attempts a
+             WHERE a.operation_id = o.id))) AS not_found,
+  o.delivery, o.execution, o.control`;
 
 /** Every part is read by its own partial index, oldest first, and gives at most one page. */
 const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
@@ -38,7 +60,8 @@ const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
     id: 'o.id',
     sql: `SELECT 'operation' AS type, o.id, o.id AS operation_id, o.delivery_changed_at AS since,
                  o.row_version, o.delivery_reason AS reason, NULL AS external_id, NULL AS kind,
-                 a.outcome, a.code
+                 a.outcome, a.code,
+                 ${ABOUT_OPERATION('o.delivery_changed_at')}
           FROM operations o
           LEFT JOIN LATERAL (SELECT outcome, code FROM delivery_attempts
                              WHERE operation_id = o.id ORDER BY number DESC LIMIT 1) a ON true
@@ -48,7 +71,8 @@ const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
     time: 'd.opened_at',
     id: 'd.id',
     sql: `SELECT 'discrepancy', d.id, d.operation_id, d.opened_at, d.row_version, NULL,
-                 d.external_operation_id, d.kind, NULL, NULL
+                 d.external_operation_id, d.kind, NULL, NULL,
+                 ${ABOUT_OPERATION('d.opened_at')}
           FROM discrepancies d LEFT JOIN operations o ON o.id = d.operation_id
           WHERE d.status = 'open' AND o.control IS DISTINCT FROM 'released'`,
   },
@@ -56,7 +80,7 @@ const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
     time: 'e.received_at',
     id: 'e.id',
     sql: `SELECT 'inbox', e.id, o.id, e.received_at, e.row_version, e.reason, e.operation_id, NULL,
-                 NULL, NULL
+                 NULL, NULL, ${ABOUT_OPERATION('e.received_at')}
           FROM inbox_events e LEFT JOIN operations o ON o.id = ${MESSAGE_OPERATION_SQL}
           WHERE e.disposition = 'quarantined' AND e.closed_at IS NULL`,
   },
@@ -73,7 +97,7 @@ export async function listQueue(
     return `(${sql} ${after} ORDER BY ${time}, ${id} LIMIT $1)`;
   });
   const names = `(type, id, operation_id, since, row_version, reason, external_id, kind, outcome,
-                  code)`;
+                  code, open_discrepancies, not_found, delivery, execution, control)`;
   const { rows } = await db.query<Row>(
     `SELECT p.*, ${cursorTime('p.since')} AS cursor_at
      FROM (${union.join(' UNION ALL ')}) AS p ${names} ORDER BY p.since, p.id LIMIT $1`,
@@ -92,12 +116,18 @@ function toItem(row: Row): QueueItem {
     reason: row.operation_id || !row.external_id ? reason : `${reason} (${row.external_id})`,
     since: row.since,
     recommended_action,
+    open_discrepancies: row.open_discrepancies,
     row_version: Number(row.row_version),
   };
 }
 
 function advice(row: Row) {
-  if (row.type === 'operation') return operationAdvice(row.reason, row);
-  if (row.type === 'inbox') return messageAdvice(row.reason, row.operation_id !== null);
-  return discrepancyAdvice(row.kind as DiscrepancyKind);
+  const { delivery } = row;
+  const known = {
+    notFound: row.not_found,
+    canRetry: delivery !== null && allowedActions({ ...row, delivery }).includes('retry'),
+  };
+  if (row.type === 'operation') return operationAdvice(row.reason, row, known);
+  if (row.type === 'inbox') return messageAdvice(row.reason, row.operation_id !== null, known);
+  return discrepancyAdvice(row.kind as DiscrepancyKind, known);
 }

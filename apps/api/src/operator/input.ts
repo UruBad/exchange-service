@@ -23,10 +23,13 @@ export type OperationsQuery = PageQuery & {
 /** `row_version` is the version of the record on the operator's screen. */
 export type CommandInput = { row_version: number; reason: string | null };
 export type ReasonedInput = CommandInput & { reason: string };
+/** `seen_discrepancies`: the open discrepancies that the operator's screen has shown. */
+export type ReleaseInput = ReasonedInput & { seen_discrepancies: string[] };
 export type BatchItem = { id: string; row_version: number };
 
 const MAX_REASON = 1000;
 const MAX_BATCH = 100;
+const MAX_SEEN = 100;
 
 const isVersion = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 1;
 
@@ -82,6 +85,15 @@ export function parseReasoned(body: unknown): ReasonedInput {
     throw new BadRequestException({ code: 'REASON_REQUIRED', message: 'Укажите причину' });
   }
   return { row_version, reason };
+}
+
+export function parseRelease(body: unknown): ReleaseInput {
+  if (!isObject(body)) throw invalid({ body: 'Ожидается объект JSON' });
+  const { seen_discrepancies: seen, ...rest } = body;
+  if (!Array.isArray(seen) || seen.length > MAX_SEEN || !seen.every(isUuid)) {
+    throw invalid({ seen_discrepancies: `Нужен список ID показанных расхождений, до ${MAX_SEEN}` });
+  }
+  return { ...parseReasoned(rest), seen_discrepancies: seen.map((id) => id.toLowerCase()) };
 }
 
 /** Refuses the whole list before anything runs. */

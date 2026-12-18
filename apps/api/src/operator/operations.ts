@@ -4,14 +4,14 @@ import type { DiscrepancyKind } from '../exchange/discrepancies.js';
 import type { Failure, Result } from '../exchange/fact.js';
 import type { Control, Delivery, Execution } from '../exchange/lock.js';
 import { cursorTime, toPage } from '../tasks/input.js';
-import { discrepancyAdvice } from './advice.js';
+import { discrepancyReason } from './advice.js';
 import { allowedActions } from './allowed.js';
 import type { OperationsQuery } from './input.js';
 import { actorName, SYSTEM } from './names.js';
 
-/** The operation has an open discrepancy; `o` is the operations row. */
-export const HAS_DISCREPANCY_SQL = `EXISTS (SELECT FROM discrepancies x
-  WHERE x.operation_id = o.id AND x.status = 'open')`;
+/** Ids of the open discrepancies of an operation, oldest first; `o` is the operations row. */
+export const OPEN_DISCREPANCIES_SQL = `ARRAY(SELECT x.id::text FROM discrepancies x
+  WHERE x.operation_id = o.id AND x.status = 'open' ORDER BY x.opened_at, x.id)`;
 
 /** The id of our operation a message is about; an id in another form is not ours. */
 export const MESSAGE_OPERATION_SQL = `CASE WHEN e.operation_id ~
@@ -38,14 +38,14 @@ type OperationSummaryRow = {
   confirmed_at: Date | null;
   created_at: Date;
   updated_at: Date;
-  has_discrepancy: boolean;
+  open_discrepancies: string[];
   row_version: string;
 };
 
 const COLUMNS = `o.id, o.task_id, t.title, t.object_code, u.name AS author, o.delivery,
   o.delivery_reason, o.execution, o.control, o.released_reason, o.external_version, o.result,
   o.error, o.accepted_at, o.confirmed_at, o.created_at, o.updated_at,
-  ${HAS_DISCREPANCY_SQL} AS has_discrepancy, o.row_version`;
+  ${OPEN_DISCREPANCIES_SQL} AS open_discrepancies, o.row_version`;
 const FROM =
   'FROM operations o JOIN tasks t ON t.id = o.task_id JOIN users u ON u.id = t.author_id';
 
@@ -161,7 +161,7 @@ export async function readDiscrepancies(
   );
   return rows.map(({ user_name, ...row }) => ({
     ...row,
-    reason: discrepancyAdvice(row.kind).reason,
+    reason: discrepancyReason(row.kind),
     closed_by: row.status === 'closed' ? (user_name ?? SYSTEM) : null,
   }));
 }

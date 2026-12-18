@@ -1,18 +1,30 @@
 import type { DiscrepancyKind } from '../exchange/discrepancies.js';
 
+/** What the other side and our rules say about the operation of a row. */
+export type Known = {
+  /** It was asked after the event the row is about, and has no such operation. */
+  notFound: boolean;
+  canRetry: boolean;
+};
+
 /** What a row of the queue says: the cause and one safe step. */
 export type Advice = { reason: string; recommended_action: string };
 
+const SEND_AGAIN = 'Повторите отправку с тем же ID: во внешней системе этой операции нет';
+const ACCEPTED_AND_LOST =
+  'Не отправляйте её снова: выясните у владельца внешней системы, исполнена ли она';
 const ASK_STATE = 'Запросите состояние: операция могла быть принята';
 
 /** `last` is the last attempt to send; it tells why the operation needs help. */
 export function operationAdvice(
   reason: string | null,
   last: { outcome: string | null; code: string | null },
+  { notFound, canRetry }: Known,
 ): Advice {
   return {
     reason: reason ?? 'Отправка не удалась',
-    recommended_action: operationAction(last.outcome, last.code),
+    recommended_action:
+      notFound && canRetry ? SEND_AGAIN : operationAction(last.outcome, last.code),
   };
 }
 
@@ -40,7 +52,7 @@ const DISCREPANCIES: Record<DiscrepancyKind, [reason: string, action: string]> =
   ],
   missing_externally: [
     'Внешняя система приняла операцию, но больше её не находит',
-    'Не отправляйте её снова: выясните у владельца внешней системы, исполнена ли она',
+    ACCEPTED_AND_LOST,
   ],
   unknown_to_us: [
     'Во внешней системе есть операция, которой у нас нет',
@@ -51,17 +63,28 @@ const DISCREPANCIES: Record<DiscrepancyKind, [reason: string, action: string]> =
   result_overdue: ['Операция принята, но результат не пришёл в срок', 'Запросите состояние'],
 };
 
-export function discrepancyAdvice(kind: DiscrepancyKind): Advice {
-  const [reason, recommended_action] = DISCREPANCIES[kind];
-  return { reason, recommended_action };
+export const discrepancyReason = (kind: DiscrepancyKind) => DISCREPANCIES[kind][0];
+
+export function discrepancyAdvice(kind: DiscrepancyKind, { notFound, canRetry }: Known): Advice {
+  const [reason, action] = DISCREPANCIES[kind];
+  if (kind !== 'result_overdue' || !notFound) return { reason, recommended_action: action };
+  return { reason, recommended_action: canRetry ? SEND_AGAIN : ACCEPTED_AND_LOST };
 }
 
 /** `ours`: the message is about an operation that we have. */
-export function messageAdvice(reason: string | null, ours: boolean): Advice {
+export function messageAdvice(
+  reason: string | null,
+  ours: boolean,
+  { notFound, canRetry }: Known,
+): Advice {
   return {
     reason: reason ?? 'Сообщение внешней системы не удалось применить',
-    recommended_action: ours
-      ? 'Запросите состояние операции, затем закройте сообщение'
-      : 'Выясните у владельца внешней системы, что это за сообщение, затем закройте его',
+    recommended_action: messageAction(ours, notFound, canRetry),
   };
+}
+
+function messageAction(ours: boolean, notFound: boolean, canRetry: boolean): string {
+  if (ours && notFound && canRetry) return `${SEND_AGAIN}. Затем закройте сообщение`;
+  if (ours && !notFound) return 'Запросите состояние операции, затем закройте сообщение';
+  return 'Выясните у владельца внешней системы, что это за сообщение, затем закройте его';
 }
