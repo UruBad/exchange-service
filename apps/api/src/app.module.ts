@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { authControllers, authProviders } from './auth/auth.module.js';
 import { CONFIG, type Config, loadConfig } from './config.js';
 import { DB_POOL, HealthController, PoolShutdown } from './db/health.js';
 import { createPool } from './db/pool.js';
@@ -7,10 +8,11 @@ const providers = [
   { provide: CONFIG, useFactory: (): Config => loadConfig() },
   { provide: DB_POOL, useFactory: () => createPool(loadConfig().databaseUrl) },
   PoolShutdown,
+  ...authProviders,
 ];
 
-/** HTTP process: later tasks add auth, tasks, callbacks and operator routes here. */
-@Module({ controllers: [HealthController], providers })
+/** HTTP process: later tasks add tasks, callbacks and operator routes here. */
+@Module({ controllers: [HealthController, ...authControllers], providers })
 export class AppModule {}
 
 /** Worker process: only health checks for now; the delivery loop arrives in a later task. */

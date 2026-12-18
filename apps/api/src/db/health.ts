@@ -8,6 +8,7 @@ import {
   type OnApplicationShutdown,
 } from '@nestjs/common';
 import type { Pool } from 'pg';
+import { Public } from '../auth/decorators.js';
 
 export const DB_POOL = Symbol('DB_POOL');
 
@@ -19,6 +20,7 @@ export class PoolShutdown implements OnApplicationShutdown {
   }
 }
 
+@Public()
 @Controller('health')
 export class HealthController {
   constructor(@Inject(DB_POOL) private readonly pool: Pool) {}

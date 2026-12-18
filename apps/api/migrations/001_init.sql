@@ -12,6 +12,7 @@ END $$;
 CREATE TABLE users (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   login         text NOT NULL UNIQUE,
+  name          text NOT NULL,
   role          text NOT NULL CHECK (role IN ('initiator', 'operator')),
   password_hash text NOT NULL,
   created_at    timestamptz NOT NULL DEFAULT now()

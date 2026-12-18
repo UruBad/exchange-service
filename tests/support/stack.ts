@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { Pool } from 'pg';
+import { seedDemoUsers } from '../../apps/api/src/db/demo-users.js';
 import { migrate as migrateApp } from '../../apps/api/src/db/migrate.js';
 import { migrate as migrateEmulator } from '../../apps/emulator/src/db/migrate.js';
 
@@ -142,6 +143,7 @@ export async function startStack(opts: { emulator?: boolean } = {}): Promise<Sta
     const emuUrl = pgUrl('emulator', 'emulator', emu.hostPort, 'emulator');
 
     await migrateApp(appOwnerUrl, resolve(root, 'apps/api/migrations'));
+    await seedDemoUsers(appOwnerUrl);
     await migrateEmulator(emuUrl, resolve(root, 'apps/emulator/migrations'));
 
     const appDb = makePool(appRuntimeUrl);

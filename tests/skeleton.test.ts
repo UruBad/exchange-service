@@ -33,7 +33,7 @@ async function waitFor(fn: () => Promise<boolean>, ms = 30_000) {
 
 async function operationId(): Promise<string> {
   const { rows: u } = await stack.appOwnerDb.query(
-    `INSERT INTO users (login, role, password_hash) VALUES ($1, 'initiator', 'x') RETURNING id`,
+    `INSERT INTO users (login, name, role, password_hash) VALUES ($1, 'U', 'initiator', 'x') RETURNING id`,
     [`u-${Math.random()}`],
   );
   const { rows: t } = await stack.appOwnerDb.query(
@@ -132,7 +132,9 @@ describe('skeleton', () => {
     await denied(`UPDATE tasks SET title = 'changed'`);
     await denied('DELETE FROM users');
     await denied(`UPDATE users SET role = 'operator'`);
-    await denied(`INSERT INTO users (login, role, password_hash) VALUES ('x', 'operator', 'x')`);
+    await denied(
+      `INSERT INTO users (login, name, role, password_hash) VALUES ('x', 'x', 'operator', 'x')`,
+    );
     await denied('DELETE FROM operator_actions');
     await denied(`UPDATE operator_actions SET command = 'x'`);
     // what the application really needs stays allowed
