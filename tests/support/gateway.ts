@@ -8,7 +8,10 @@ export type Sent = {
   payload: { title: string; object_code: string; instructions: string };
 };
 export type Call = {
+  method: string;
+  path: string;
   headers: IncomingHttpHeaders;
+  /** null for a request without a body. */
   sent: Sent;
   res: ServerResponse;
   /** Passes the request on to the real emulator. */
@@ -21,9 +24,11 @@ export type Handler = (call: Call) => void | Promise<void>;
 
 /**
  * Stands between the application and the real emulator, so that a test can hold, change or break
- * one answer. Without a handler it only forwards.
+ * one answer. Without a handler it only forwards. The target may be a function, for a gateway
+ * that has to be known to a process before the emulator has an address.
  */
-export async function startGateway(target: string) {
+export async function startGateway(target: string | (() => string)) {
+  const base = () => (typeof target === 'string' ? target : target());
   const relay: Handler = (call) => call.relay();
   let handler = relay;
   let calls: Call[] = [];
@@ -32,15 +37,17 @@ export async function startGateway(target: string) {
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const raw = Buffer.concat(chunks);
     const call: Call = {
+      method: req.method ?? '',
+      path: req.url ?? '',
       headers: req.headers,
       sent: JSON.parse(raw.toString() || 'null') as Sent,
       res,
       async forward() {
         const { authorization = '', 'content-type': type = '' } = req.headers;
-        const reply = await fetch(`${target}${req.url}`, {
+        const reply = await fetch(`${base()}${req.url}`, {
           method: req.method,
           headers: { authorization, 'content-type': type },
-          body: raw,
+          body: raw.length > 0 ? raw : null,
         });
         return { status: reply.status, body: await reply.text() };
       },

@@ -1,0 +1,196 @@
+import type { Pool, PoolClient } from 'pg';
+import { withTx } from '../db/tx.js';
+import type { DiscrepancyKind } from '../exchange/discrepancies.js';
+import type { Failure, Result } from '../exchange/fact.js';
+import type { Control, Delivery, Execution } from '../exchange/lock.js';
+import { cursorTime, toPage } from '../tasks/input.js';
+import { discrepancyAdvice } from './advice.js';
+import { allowedActions } from './allowed.js';
+import type { OperationsQuery } from './input.js';
+import { actorName, SYSTEM } from './names.js';
+
+/** The operation has an open discrepancy; `o` is the operations row. */
+export const HAS_DISCREPANCY_SQL = `EXISTS (SELECT FROM discrepancies x
+  WHERE x.operation_id = o.id AND x.status = 'open')`;
+
+/** The id of our operation a message is about; an id in another form is not ours. */
+export const MESSAGE_OPERATION_SQL = `CASE WHEN e.operation_id ~
+  '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN e.operation_id::uuid END`;
+
+/** Enough to recognise a message; the whole body may have 64 KB. */
+const BODY_EXCERPT = 4000;
+
+type OperationSummaryRow = {
+  id: string;
+  task_id: string;
+  title: string;
+  object_code: string;
+  author: string;
+  delivery: Delivery;
+  delivery_reason: string | null;
+  execution: Execution;
+  control: Control;
+  released_reason: string | null;
+  external_version: number;
+  result: Result | null;
+  error: Failure | null;
+  accepted_at: Date | null;
+  confirmed_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+  has_discrepancy: boolean;
+  row_version: string;
+};
+
+const COLUMNS = `o.id, o.task_id, t.title, t.object_code, u.name AS author, o.delivery,
+  o.delivery_reason, o.execution, o.control, o.released_reason, o.external_version, o.result,
+  o.error, o.accepted_at, o.confirmed_at, o.created_at, o.updated_at,
+  ${HAS_DISCREPANCY_SQL} AS has_discrepancy, o.row_version`;
+const FROM =
+  'FROM operations o JOIN tasks t ON t.id = o.task_id JOIN users u ON u.id = t.author_id';
+
+const toSummary = <T extends OperationSummaryRow>(row: T) => ({
+  ...row,
+  row_version: Number(row.row_version),
+  allowed_actions: allowedActions(row),
+});
+
+/** Newest first. */
+export async function listOperations(db: Pool, query: OperationsQuery) {
+  const params: unknown[] = [query.limit + 1];
+  const where = ['true'];
+  const add = (value: unknown, condition: (param: string) => string) => {
+    if (value === null) return;
+    params.push(value);
+    where.push(condition(`$${params.length}`));
+  };
+  add(query.delivery, (p) => `o.delivery = ${p}`);
+  add(query.execution, (p) => `o.execution = ${p}`);
+  add(query.control, (p) => `o.control = ${p}`);
+  // strpos has no wildcards, so % and _ are ordinary characters
+  add(
+    query.q,
+    (
+      p,
+    ) => `(strpos(lower(t.title), lower(${p})) > 0 OR strpos(lower(t.object_code), lower(${p})) > 0
+             OR strpos(o.id::text, lower(${p})) > 0)`,
+  );
+  if (query.cursor) {
+    params.push(query.cursor.at, query.cursor.id);
+    where.push(
+      `(o.created_at, o.id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`,
+    );
+  }
+  const { rows } = await db.query<OperationSummaryRow & { cursor_at: string }>(
+    `SELECT ${COLUMNS}, ${cursorTime('o.created_at')} AS cursor_at ${FROM}
+     WHERE ${where.join(' AND ')} ORDER BY o.created_at DESC, o.id DESC LIMIT $1`,
+    params,
+  );
+  return toPage('operations', rows, query.limit, ({ cursor_at: _, ...row }) => toSummary(row));
+}
+
+/** One moment of the database for all parts of the card. */
+export const getCard = (pool: Pool, id: string) =>
+  withTx(pool, async (tx) => {
+    await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+    return readCard(tx, id);
+  });
+
+/** Everything about one operation, or null. Commands return it as `current`. */
+export async function readCard(tx: PoolClient, id: string) {
+  const { rows } = await tx.query<OperationSummaryRow & { instructions: string }>(
+    `SELECT ${COLUMNS}, t.instructions ${FROM} WHERE o.id = $1`,
+    [id],
+  );
+  if (!rows[0]) return null;
+  const attempts = await tx.query(
+    `SELECT attempt_id, number, started_at, finished_at, outcome, code, response_excerpt
+     FROM delivery_attempts WHERE operation_id = $1 ORDER BY number`,
+    [id],
+  );
+  const actions = await tx.query(
+    `SELECT a.id, a.command, u.name AS actor, a.reason, a.version_before::int AS version_before,
+            a.created_at
+     FROM operator_actions a JOIN users u ON u.id = a.actor_id
+     WHERE a.target_type = 'operation' AND a.target_id = $1 ORDER BY a.created_at, a.id`,
+    [id],
+  );
+  const history = await tx.query<{ user_name: string | null; actor_name: string | null }>(
+    `SELECT l.id::int AS id, l.at, l.entity, l.entity_id, l.action, l.source, l.reason, l.before,
+            l.after, l.actor_name, u.name AS user_name
+     FROM audit_log l LEFT JOIN users u ON u.id = l.actor_id
+     WHERE l.operation_id = $1 ORDER BY l.id`,
+    [id],
+  );
+  return {
+    ...toSummary(rows[0]),
+    attempts: attempts.rows,
+    events: await readMessages(tx, 'e.operation_id = $1::text', id),
+    actions: actions.rows,
+    discrepancies: await readDiscrepancies(tx, 'd.operation_id = $1', id),
+    history: history.rows.map(({ user_name, actor_name, ...row }) => ({
+      ...row,
+      actor: actorName({ user_name, actor_name }),
+    })),
+  };
+}
+
+export async function readDiscrepancies(
+  tx: PoolClient,
+  where: 'd.operation_id = $1' | 'd.id = $1',
+  id: string,
+) {
+  const { rows } = await tx.query<{
+    id: string;
+    external_operation_id: string;
+    operation_id: string | null;
+    kind: DiscrepancyKind;
+    status: 'open' | 'closed';
+    details: unknown;
+    opened_at: Date;
+    closed_at: Date | null;
+    close_reason: string | null;
+    row_version: number;
+    user_name: string | null;
+  }>(
+    `SELECT d.id, d.external_operation_id, d.operation_id, d.kind, d.status, d.details, d.opened_at,
+            d.closed_at, d.close_reason, d.row_version::int AS row_version, u.name AS user_name
+     FROM discrepancies d LEFT JOIN users u ON u.id = d.closed_by
+     WHERE ${where} ORDER BY d.opened_at, d.id`,
+    [id],
+  );
+  return rows.map(({ user_name, ...row }) => ({
+    ...row,
+    reason: discrepancyAdvice(row.kind).reason,
+    closed_by: row.status === 'closed' ? (user_name ?? SYSTEM) : null,
+  }));
+}
+
+/** Incoming messages with the start of their body, which is only ever shown as text. */
+export async function readMessages(
+  tx: PoolClient,
+  where: 'e.operation_id = $1::text' | 'e.id = $1',
+  id: string,
+) {
+  const { rows } = await tx.query<{
+    id: string;
+    event_id: string | null;
+    operation_id: string | null;
+    disposition: string;
+    reason: string | null;
+    received_at: Date;
+    body: Buffer;
+    closed_at: Date | null;
+    closed_by: string | null;
+    close_reason: string | null;
+    row_version: number;
+  }>(
+    `SELECT e.id, e.event_id, e.operation_id, e.disposition, e.reason, e.received_at,
+            substring(e.raw_body FOR ${BODY_EXCERPT}) AS body, e.closed_at, u.name AS closed_by,
+            e.close_reason, e.row_version::int AS row_version
+     FROM inbox_events e LEFT JOIN users u ON u.id = e.closed_by
+     WHERE ${where} ORDER BY e.received_at, e.id`,
+    [id],
+  );
+  return rows.map((row) => ({ ...row, body: row.body.toString('utf8') }));
+}

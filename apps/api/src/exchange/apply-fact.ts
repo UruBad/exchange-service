@@ -222,6 +222,7 @@ async function save(tx: PoolClient, op: OperationRow, next: State): Promise<void
     `UPDATE operations
      SET delivery = $4, delivery_reason = $5, execution = $6, control = $7, released_reason = $8,
          external_version = $9, result = $10, error = $11,
+         delivery_changed_at = CASE WHEN delivery <> $4 THEN clock.at ELSE delivery_changed_at END,
          accepted_at = COALESCE(accepted_at, clock.at),
          confirmed_at = CASE WHEN $6 IN ('succeeded', 'failed')
                              THEN COALESCE(confirmed_at, clock.at) END,

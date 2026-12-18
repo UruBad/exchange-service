@@ -183,6 +183,13 @@ async function settle(deps: DeliverDeps, claim: Claim, outcome: SendOutcome, tra
       await changeDelivery(tx, op, 'rejected', outcome.message);
     } else if (outcome.kind !== 'transient') {
       await changeDelivery(tx, op, 'needs_help', outcome.detail);
+    } else if (queued.attempts_in_cycle === 0) {
+      // While this request was on its way the operator began a new cycle, to which it does not
+      // belong: it costs the cycle nothing and does not put off its first attempt.
+      await tx.query(
+        'UPDATE outbox SET lease_token = NULL, lease_until = NULL WHERE operation_id = $1',
+        [op.id],
+      );
     } else if (queued.attempts_in_cycle >= deps.delivery.maxAttempts) {
       const reason = `${spent(queued.attempts_in_cycle)}. ${outcome.detail}`;
       await changeDelivery(tx, op, 'needs_help', reason);
@@ -217,6 +224,8 @@ async function changeDelivery(
 ): Promise<void> {
   await tx.query(
     `UPDATE operations SET delivery = $2, delivery_reason = $3, updated_at = clock_timestamp(),
+            delivery_changed_at = CASE WHEN delivery <> $2 THEN clock_timestamp()
+                                       ELSE delivery_changed_at END,
             row_version = row_version + CASE WHEN delivery <> $2 THEN 1 ELSE 0 END
      WHERE id = $1`,
     [op.id, delivery, reason],

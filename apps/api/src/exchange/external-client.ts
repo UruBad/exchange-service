@@ -14,6 +14,11 @@ export type SendOutcome =
   | { kind: 'transient' | 'malformed' | 'id_conflict' | 'refused'; detail: string }
   | { kind: 'rejected'; code: string; message: string };
 
+/** What a question about the state of an operation brings; `detail` is for the operator. */
+export type StateOutcome =
+  | { kind: 'fact'; fact: Fact }
+  | { kind: 'not_found' | 'unavailable' | 'malformed'; detail: string };
+
 /** What the attempt keeps of the exchange: HTTP status or network error, and the answer's start. */
 export type Trace = { code: string; excerpt: string | null };
 
@@ -47,11 +52,7 @@ export class ExternalClient {
         payload: op.payload,
       });
     } catch (err) {
-      const code = errorCode(err);
-      const detail =
-        code === 'TIMEOUT'
-          ? `Внешняя система не ответила за ${this.cfg.timeoutMs / 1000} с`
-          : `Нет связи с внешней системой (${code})`;
+      const { code, detail } = this.noAnswer(err);
       return { kind: 'transient', detail, trace: { code, excerpt: null } };
     }
     const trace = {
@@ -59,6 +60,40 @@ export class ExternalClient {
       excerpt: this.storable(answer.text) || null,
     };
     return { ...this.classify(op, answer), trace };
+  }
+
+  /** Never throws either. Nothing here says that the operation has failed: that is a fact. */
+  async queryState(operationId: string): Promise<StateOutcome> {
+    let answer: Answer;
+    try {
+      answer = await this.exchange('GET', `/operations/${operationId}`);
+    } catch (err) {
+      return { kind: 'unavailable', detail: this.noAnswer(err).detail };
+    }
+    const { status, body, echoesToken } = answer;
+    if (echoesToken) {
+      const detail = `В ответе внешней системы наш токен доступа (${status}), ответ не использован`;
+      return { kind: 'malformed', detail };
+    }
+    if (status === 404) {
+      const detail = 'Внешняя система не нашла операцию с этим ID';
+      return { kind: 'not_found', detail };
+    }
+    if (status < 200 || status >= 300) {
+      return { kind: 'unavailable', detail: `Внешняя система не сообщила состояние (${status})` };
+    }
+    const fact = parseFact(body);
+    if (fact?.operationId === operationId) return { kind: 'fact', fact };
+    return { kind: 'malformed', detail: `Ответ внешней системы не разобрать (${status})` };
+  }
+
+  private noAnswer(err: unknown): { code: string; detail: string } {
+    const code = errorCode(err);
+    const detail =
+      code === 'TIMEOUT'
+        ? `Внешняя система не ответила за ${this.cfg.timeoutMs / 1000} с`
+        : `Нет связи с внешней системой (${code})`;
+    return { code, detail };
   }
 
   private classify(op: OutgoingOperation, { status, body, echoesToken }: Answer): SendOutcome {
@@ -93,14 +128,14 @@ export class ExternalClient {
   }
 
   /** The timeout covers reading the body too. Throws only if there is no whole answer. */
-  private async exchange(method: string, path: string, body: unknown): Promise<Answer> {
+  private async exchange(method: string, path: string, body?: unknown): Promise<Answer> {
     const res = await fetch(`${this.base}${path}`, {
       method,
       headers: {
         authorization: `Bearer ${this.cfg.token}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify(body),
+      body: body === undefined ? null : JSON.stringify(body),
       redirect: 'manual', // a redirect must not carry the token elsewhere
       signal: AbortSignal.timeout(this.cfg.timeoutMs),
     });

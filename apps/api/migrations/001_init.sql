@@ -58,6 +58,8 @@ CREATE TABLE operations (
   result           jsonb,
   error            jsonb,
   delivery_reason  text,
+  -- Since when the delivery is what it is: the age of a problem in the operator's queue.
+  delivery_changed_at timestamptz NOT NULL DEFAULT now(),
   released_reason  text,
   accepted_at      timestamptz,
   confirmed_at     timestamptz,
@@ -71,6 +73,10 @@ CREATE TABLE operations (
     CHECK (execution <> 'succeeded' OR result IS NOT NULL)
 );
 CREATE INDEX operations_delivery_idx ON operations (delivery);
+CREATE INDEX operations_created_idx ON operations (created_at DESC, id DESC);
+-- The operator's queue reads this one and the two *_open_* indexes below, each in its own order.
+CREATE INDEX operations_needs_help_idx ON operations (delivery_changed_at, id)
+  WHERE delivery = 'needs_help' AND control = 'active';
 CREATE INDEX operations_confirmed_idx ON operations (confirmed_at) WHERE confirmed_at IS NOT NULL;
 
 CREATE TABLE outbox (
@@ -114,7 +120,7 @@ CREATE TABLE inbox_events (
 );
 CREATE UNIQUE INDEX inbox_events_applied_uq ON inbox_events (event_id) WHERE disposition = 'applied';
 CREATE INDEX inbox_events_operation_idx ON inbox_events (operation_id);
-CREATE INDEX inbox_events_open_quarantine_idx ON inbox_events (received_at)
+CREATE INDEX inbox_events_open_quarantine_idx ON inbox_events (received_at, id)
   WHERE disposition = 'quarantined' AND closed_at IS NULL;
 
 CREATE TABLE operator_actions (
@@ -148,6 +154,7 @@ CREATE TABLE audit_log (
   CHECK ((actor_kind = 'user' AND actor_id IS NOT NULL) OR (actor_kind = 'system' AND actor_name IS NOT NULL))
 );
 CREATE INDEX audit_log_operation_idx ON audit_log (operation_id, id);
+CREATE INDEX audit_log_entity_idx ON audit_log (entity, entity_id, id);
 
 CREATE TABLE discrepancies (
   id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -167,7 +174,7 @@ CREATE TABLE discrepancies (
   row_version           bigint NOT NULL DEFAULT 1,
   UNIQUE (external_operation_id, kind, fingerprint)
 );
-CREATE INDEX discrepancies_open_idx ON discrepancies (opened_at) WHERE status = 'open';
+CREATE INDEX discrepancies_open_idx ON discrepancies (opened_at, id) WHERE status = 'open';
 CREATE INDEX discrepancies_operation_idx ON discrepancies (operation_id);
 
 CREATE TABLE reconciliation_runs (

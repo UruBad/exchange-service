@@ -5,6 +5,7 @@ import { DB_POOL, HealthController, PoolShutdown } from './db/health.js';
 import { createPool } from './db/pool.js';
 import { DeliveryLoop } from './exchange/delivery-loop.js';
 import { EventsController } from './exchange/events.controller.js';
+import { operatorControllers, operatorProviders } from './operator/operator.module.js';
 import { taskControllers, taskProviders } from './tasks/tasks.module.js';
 
 const providers = [
@@ -14,10 +15,16 @@ const providers = [
   ...authProviders,
 ];
 
-/** HTTP process: later tasks add operator routes here. */
+/** HTTP process. */
 @Module({
-  controllers: [HealthController, ...authControllers, ...taskControllers, EventsController],
-  providers: [...providers, ...taskProviders],
+  controllers: [
+    HealthController,
+    ...authControllers,
+    ...taskControllers,
+    ...operatorControllers,
+    EventsController,
+  ],
+  providers: [...providers, ...taskProviders, ...operatorProviders],
 })
 export class AppModule {}
 

@@ -11,8 +11,14 @@ export type AuditEvent =
   | 'fact_applied'
   | 'fact_stale'
   | 'fact_conflict'
+  | 'retry_requested'
+  | 'state_requested'
+  | 'state_not_found'
+  | 'state_query_failed'
+  | 'control_released'
   | 'control_returned'
-  | 'discrepancy_closed';
+  | 'discrepancy_closed'
+  | 'message_closed';
 
 export type AuditRecord = {
   actor: Actor;

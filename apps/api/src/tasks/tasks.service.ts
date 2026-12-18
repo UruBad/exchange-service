@@ -9,12 +9,12 @@ import { contentHash, similarityHash } from './content.js';
 import { initiatorStatus, RESULT_OVERDUE_SQL, STATUS_CODE_SQL } from './initiator-status.js';
 import {
   type CreateTask,
-  type Cursor,
-  encodeCursor,
+  cursorTime,
   type ListName,
   type ListQuery,
   type PageQuery,
   type ReportQuery,
+  toPage,
 } from './input.js';
 
 /** How many similar tasks the warning shows. */
@@ -136,7 +136,7 @@ export class TasksService {
     return { ...page, total: rows[0]?.total ?? 0 };
   }
 
-  /** Newest first by (time, id). The cursor keeps microseconds, which a JS Date would lose. */
+  /** Newest first by (time, id). */
   private async page(
     list: ListName,
     time: 't.created_at' | 'o.confirmed_at',
@@ -153,16 +153,12 @@ export class TasksService {
     params.push(limit + 1);
     const { rows } = await this.pool.query<Row & { cursor_at: string }>(
       `SELECT ${COLUMNS},
-              to_char(${time} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at
+              ${cursorTime(time)} AS cursor_at
        ${FROM} WHERE ${where.join(' AND ')}
        ORDER BY ${time} DESC, t.id DESC LIMIT $${params.length}`,
       params,
     );
-    const shown = rows.slice(0, limit);
-    const last = shown.at(-1);
-    const next: Cursor | null =
-      rows.length > limit && last ? { at: last.cursor_at, id: last.id } : null;
-    return { items: shown.map(toItem), next_cursor: next && encodeCursor(list, next) };
+    return toPage(list, rows, limit, toItem);
   }
 
   /** Another author's task and a missing one look the same (INV-6). */

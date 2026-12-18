@@ -18,7 +18,7 @@ const MAX_SEARCH = 200;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 
-const invalid = (fields: Record<string, string>) =>
+export const invalid = (fields: Record<string, string>) =>
   new BadRequestException({ code: 'VALIDATION', message: 'Проверьте поля запроса', fields });
 
 export function parseCreateTask(body: unknown): CreateTask {
@@ -65,10 +65,10 @@ export function parseCreateTask(body: unknown): CreateTask {
   return input;
 }
 
-type Query = Record<string, unknown>;
+export type Query = Record<string, unknown>;
 
 /** Absent gives null; a repeated or nested parameter is an error. */
-function param(query: Query, name: string): string | null {
+export function param(query: Query, name: string): string | null {
   const value = query[name];
   if (value === undefined) return null;
   if (typeof value !== 'string' || !isStorable(value)) {
@@ -90,7 +90,7 @@ function isTimestamp(text: string): boolean {
 }
 
 /** `list` keeps a cursor of one list from being used in another, which sorts by another time. */
-export type ListName = 'tasks' | 'report';
+export type ListName = 'tasks' | 'report' | 'queue' | 'operations';
 
 export const encodeCursor = (list: ListName, { at, id }: Cursor) =>
   Buffer.from(JSON.stringify([list, at, id])).toString('base64url');
@@ -105,7 +105,7 @@ function decodeCursor(list: ListName, text: string): Cursor {
   throw invalid({ cursor: 'Неверный указатель страницы' });
 }
 
-function parsePage(list: ListName, query: Query): PageQuery {
+export function parsePage(list: ListName, query: Query): PageQuery {
   const limit = param(query, 'limit');
   const cursor = param(query, 'cursor');
   const size = limit === null ? DEFAULT_LIMIT : /^\d{1,3}$/.test(limit) ? Number(limit) : 0;
@@ -113,13 +113,37 @@ function parsePage(list: ListName, query: Query): PageQuery {
   return { limit: size, cursor: cursor === null ? null : decodeCursor(list, cursor) };
 }
 
-export function parseListQuery(query: Query): ListQuery {
+export function parseSearch(query: Query): string | null {
   const q = normalizeText(param(query, 'q') ?? '');
   if ([...q].length > MAX_SEARCH) throw invalid({ q: `Не больше ${MAX_SEARCH} символов` });
+  return q || null;
+}
+
+/** SQL for Cursor.at. It keeps microseconds, which a JS Date would lose. */
+export const cursorTime = (time: string) =>
+  `to_char(${time} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+
+/** The query asks for one row more than the page holds, to know whether there is a next one. */
+export function toPage<R extends { id: string; cursor_at: string }, T>(
+  list: ListName,
+  rows: R[],
+  limit: number,
+  toItem: (row: R) => T,
+): { items: T[]; next_cursor: string | null } {
+  const shown = rows.slice(0, limit);
+  const last = shown.at(-1);
+  const more = rows.length > limit && last;
+  return {
+    items: shown.map(toItem),
+    next_cursor: more ? encodeCursor(list, { at: last.cursor_at, id: last.id }) : null,
+  };
+}
+
+export function parseListQuery(query: Query): ListQuery {
   const state = param(query, 'state');
   const code = STATUS_CODES.find((c) => c === state) ?? null;
   if (state !== null && code === null) throw invalid({ state: 'Неизвестное состояние' });
-  return { ...parsePage('tasks', query), q: q || null, state: code };
+  return { ...parsePage('tasks', query), q: parseSearch(query), state: code };
 }
 
 export function parseReportQuery(query: Query): ReportQuery {
