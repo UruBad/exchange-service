@@ -94,7 +94,12 @@ export class ExternalClient {
       return { kind: 'not_found', detail: 'Внешняя система не нашла операцию с этим ID', code };
     }
     if (status < 200 || status >= 300) {
-      return { kind: 'unavailable', detail: 'Внешняя система не сообщила состояние', code };
+      const detail = isTemporary(status)
+        ? UNAVAILABLE
+        : status === 401 || status === 403
+          ? 'Внешняя система не приняла наш ключ доступа'
+          : 'Внешняя система не сообщила состояние';
+      return { kind: 'unavailable', detail, code };
     }
     const state = parseState(body);
     if (state?.fact.operationId === operationId) return { kind: 'state', state };

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { loadConfig } from '../apps/api/src/config.js';
 import { createPool } from '../apps/api/src/db/pool.js';
 import { withTx } from '../apps/api/src/db/tx.js';
@@ -467,8 +467,16 @@ describe('выгрузка', () => {
         first = page.body;
         call.answer(page.status, page.body);
       });
+      const logged = vi.spyOn(console, 'log');
       const result = await run();
+      const lines = logged.mock.calls.map(([line]) => JSON.parse(line));
+      logged.mockRestore();
       expect(result).toMatchObject({ status: 'failed', fixed: 0, opened: 500 });
+      // the code of the failure is only in the log, so the line must lead to the run
+      const broken = { msg: 'export broken', run_id: result?.runId, code: expect.any(String) };
+      expect(lines.filter((l) => l.msg === 'export broken')).toMatchObject(
+        reason.test('указатель') ? [] : [broken],
+      );
       const [row] = await sql('SELECT status, error FROM reconciliation_runs');
       expect(row).toMatchObject({ status: 'failed', error: expect.stringMatching(reason) });
       expect(technicalWords(row.error)).toEqual([]);

@@ -16,7 +16,7 @@ import { DB_POOL } from '../db/health.js';
 import { withTx } from '../db/tx.js';
 import { applyFact } from './apply-fact.js';
 import { canonical } from './canonical.js';
-import { type Disposition, parseFact } from './fact.js';
+import { type Disposition, type Fact, parseFact } from './fact.js';
 import { lockOperation } from './lock.js';
 import { isId, isObject, parseJson } from './wire.js';
 
@@ -54,13 +54,23 @@ async function receive(tx: PoolClient, raw: Buffer): Promise<Disposition | 'quar
   const body = parseJson(raw);
   const field = (name: string) => (isObject(body) && isId(body[name]) ? body[name] : null);
   const eventId = field('event_id');
-  const decision = await decide(tx, body, eventId);
+  const fact = parseFact(body);
+  const decision = await decide(tx, body, eventId, fact);
   const [disposition, reason] =
     typeof decision === 'string' ? [decision, null] : ['quarantined' as const, decision.reason];
   await tx.query(
-    `INSERT INTO inbox_events (event_id, operation_id, raw_body, disposition, reason)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [eventId, field('operation_id'), raw, disposition, reason],
+    `INSERT INTO inbox_events (event_id, operation_id, raw_body, disposition, reason,
+                               reported_status, reported_version)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      eventId,
+      field('operation_id'),
+      raw,
+      disposition,
+      reason,
+      fact?.status ?? null,
+      fact?.version ?? null,
+    ],
   );
   return disposition;
 }
@@ -69,10 +79,10 @@ async function decide(
   tx: PoolClient,
   body: unknown,
   eventId: string | null,
+  fact: Fact | null,
 ): Promise<Disposition | Quarantine> {
   if (body === undefined) return { reason: 'Текст сообщения не разобрать' };
   if (!eventId) return { reason: 'У сообщения нет пригодного номера' };
-  const fact = parseFact(body);
   if (!fact) return { reason: 'Состояние операции в сообщении не разобрать' };
   const op = await lockOperation(tx, fact.operationId);
   if (!op) return { reason: 'Сообщение об операции, которой у нас нет' };

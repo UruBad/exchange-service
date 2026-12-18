@@ -1,5 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { loadConfig } from '../apps/api/src/config.js';
 import { withTx } from '../apps/api/src/db/tx.js';
@@ -968,9 +968,10 @@ describe('запросить состояние', () => {
   });
 
   test.each<[string, (call: Call, id: string) => void | Promise<void>, RegExp, string]>([
-    ['503', (call) => call.answer(503, ''), /не сообщила состояние/, '503'],
-    ['429', (call) => call.answer(429, ''), /не сообщила состояние/, '429'],
-    ['401', (call) => call.answer(401, '{}'), /не сообщила состояние/, '401'],
+    ['503', (call) => call.answer(503, ''), /временно недоступна/, '503'],
+    ['429', (call) => call.answer(429, ''), /временно недоступна/, '429'],
+    ['401', (call) => call.answer(401, '{}'), /не приняла наш ключ доступа/, '401'],
+    ['403', (call) => call.answer(403, '{}'), /не приняла наш ключ доступа/, '403'],
     [
       '302',
       (call) => call.answer(302, '', { location: '/elsewhere' }),
@@ -1607,7 +1608,7 @@ describe('очередь проблем', () => {
 
   describe('совет по причине', () => {
     const REPEAT = /повторите отправку/i;
-    const advice = async (id: string) => {
+    const advice = async (id: string, externalId?: string) => {
       const [item] = await queued(id);
       const text = `${item?.reason} ${item?.recommended_action}`;
       expect(text).not.toMatch(
@@ -1615,7 +1616,9 @@ describe('очередь проблем', () => {
       );
       expect(text).not.toMatch(/созда(й|т|в)/i); // never a second task for an unknown outcome
       for (const part of [item?.reason, item?.recommended_action]) {
-        expect(technicalWords(part as string)).toEqual([]);
+        // an operation that is not ours has no card, so its row names the id
+        const known = { texts: externalId ? [externalId] : [] };
+        expect(technicalWords(part as string, known)).toEqual([]);
         expect(part).toMatch(/^[А-Я].*[а-я]/);
         expect(part?.length).toBeLessThan(200);
       }
@@ -1695,9 +1698,10 @@ describe('очередь проблем', () => {
         await disagree(id, kind);
         expect(await advice(id), kind).not.toMatch(REPEAT); // accepted is never sent again (A-09)
       }
-      const unknown = await disagree(randomUUID(), 'unknown_to_us');
-      expect(await advice(unknown.id)).toMatch(/выясните у владельца/i);
-      expect(await advice(unknown.id)).not.toMatch(REPEAT);
+      const theirs = randomUUID();
+      const unknown = await disagree(theirs, 'unknown_to_us');
+      expect(await advice(unknown.id, theirs)).toMatch(/выясните у владельца/i);
+      expect(await advice(unknown.id, theirs)).not.toMatch(REPEAT);
     });
   });
 });
@@ -1811,6 +1815,27 @@ describe('операции: список и карточка', () => {
       null,
       { status: 'succeeded', version: 3 },
     ]);
+  });
+
+  test('карточка не читает тела сообщений целиком', async () => {
+    const id = await seed(NEEDS_HELP);
+    await callback(id, 1, { note: 'я'.repeat(20_000) });
+    const read: number[] = [];
+    const db = {
+      query: async (text: string, values: unknown[]) => {
+        const reply = await stack.appDb.query(text, values);
+        for (const row of reply.rows) {
+          for (const value of Object.values(row))
+            if (Buffer.isBuffer(value)) read.push(value.length);
+        }
+        return reply;
+      },
+    } as unknown as PoolClient;
+    const { readCard } = await import('../apps/api/src/operator/operations.js');
+    const shown = await readCard(db, id);
+    expect(shown?.events).toMatchObject([{ reported: { status: 'accepted', version: 1 } }]);
+    expect(shown?.events[0]?.body_bytes).toBeGreaterThan(40_000);
+    expect(read).toEqual([4000]);
   });
 
   test('карточка: её строки очереди и совет, те же, что в очереди; у снятой их нет', async () => {

@@ -351,7 +351,8 @@ describe('отказ без повтора', () => {
     const op = await operation(id);
     expect(op).toMatchObject({ delivery, execution: 'unconfirmed', row_version: '2' });
     expect(op.delivery_reason).toMatch(/[а-я]/);
-    for (const { reason } of await history(id)) expect(technicalWords(reason)).toEqual([]);
+    const known = { texts: ['OBJ-0000'] };
+    for (const { reason } of await history(id)) expect(technicalWords(reason, known)).toEqual([]);
     const opened = { action: 'discrepancy_opened', after: { kind: 'content_mismatch' } };
     expect(await history(id)).toMatchObject([
       ...(code === '409' ? [opened] : []),

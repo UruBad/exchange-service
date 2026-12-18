@@ -109,6 +109,9 @@ CREATE TABLE inbox_events (
   event_id    text,
   operation_id text,
   raw_body    bytea NOT NULL,
+  -- What it says about the operation, null if that cannot be read: a card needs no whole bodies.
+  reported_status  text CHECK (reported_status IN ('accepted', 'running', 'succeeded', 'failed')),
+  reported_version integer,
   disposition text NOT NULL
               CHECK (disposition IN ('applied', 'stale', 'duplicate', 'conflict', 'quarantined')),
   reason      text,
@@ -116,7 +119,8 @@ CREATE TABLE inbox_events (
   closed_at   timestamptz,
   closed_by   uuid REFERENCES users (id),
   close_reason text,
-  row_version bigint NOT NULL DEFAULT 1
+  row_version bigint NOT NULL DEFAULT 1,
+  CHECK ((reported_status IS NULL) = (reported_version IS NULL))
 );
 CREATE UNIQUE INDEX inbox_events_applied_uq ON inbox_events (event_id) WHERE disposition = 'applied';
 CREATE INDEX inbox_events_operation_idx ON inbox_events (operation_id);

@@ -694,7 +694,7 @@ test.describe('ответа нет или он плохой', () => {
     await world.turnOn('unavailable');
     await press(page, 'Запросить состояние');
     await expect(told(page)).toContainText('Состояние узнать не удалось');
-    await expect(told(page)).toContainText('Внешняя система не сообщила состояние');
+    await expect(told(page)).toContainText('Внешняя система временно недоступна');
     await expect(told(page)).toContainText('доставка — нужна помощь');
     await world.turnOff();
     await press(page, 'Запросить состояние');
@@ -946,7 +946,8 @@ test('после всех сбоев на первом виде нет техн�
   await world.callback('{"event_id":"битое', 202);
   await world.callback(event({ event_id: 7, status: 'running' }), 202);
   await world.callback(event({ status: 'непонятно' }), 202);
-  await world.callback(event({ operation_id: randomUUID(), status: 'running' }), 202);
+  const stranger = randomUUID();
+  await world.callback(event({ operation_id: stranger, status: 'running' }), 202);
   await world.callback(event({ status: 'running' }), 200);
   const { rows: applied } = await stack.appOwnerDb.query(
     `SELECT event_id FROM inbox_events WHERE disposition = 'applied' AND operation_id = $1`,
@@ -966,10 +967,17 @@ test('после всех сбоев на первом виде нет техн�
   await world.act(second, down.id, 'release');
   await world.act(second, down.id, 'return');
 
+  const known = {
+    texts: [
+      ...[FIELDS.object_code, 'OBJ-1099', 'OBJ-0000', 'EXT-77', stranger],
+      ...ids.map((id) => `ACT-${id}`), // numbers of their results
+    ],
+    codes: ['OBJECT_BLOCKED', 'E7'], // theirs: an operator quotes them to the other side
+  };
   const plain = async (where: string) =>
-    expect(technicalWords(await firstView(page)), where).toEqual([]);
+    expect(technicalWords(await firstView(page), known), where).toEqual([]);
   await signIn(page, olga, '/operator');
-  expect(await rows(page).count()).toBeGreaterThan(10);
+  await expect.poll(() => rows(page).count()).toBeGreaterThan(10);
   await plain('queue');
   for (const path of ['/operator/operations', '/operator/reconciliation?state=all']) {
     await page.goto(path);

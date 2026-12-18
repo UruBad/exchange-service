@@ -66,7 +66,7 @@ async function execute(deps: Deps, run: { id: string; boundaryAt: Date }): Promi
   try {
     const versionsBefore = await knownVersions(pool);
     const seen = new Set<string>();
-    const exportProblem = await readExport(deps, async (state) => {
+    const exportProblem = await readExport(deps, run.id, async (state) => {
       const id = state.fact.operationId;
       seen.add(id);
       compared++;
@@ -101,6 +101,7 @@ async function execute(deps: Deps, run: { id: string; boundaryAt: Date }): Promi
 /** Hands over every readable item. Returns why the export is not whole, or null if it is. */
 async function readExport(
   deps: Deps,
+  runId: string,
   onState: (state: ExternalState) => Promise<void>,
 ): Promise<string | null> {
   let unreadable = 0;
@@ -108,7 +109,7 @@ async function readExport(
   for (;;) {
     const page: PageOutcome = await readPage(deps, cursor);
     if (page.kind !== 'page') {
-      log('error', 'export broken', { kind: page.kind, code: page.code });
+      log('error', 'export broken', { run_id: runId, kind: page.kind, code: page.code });
       return `Выгрузка оборвалась. ${page.detail}`;
     }
     for (const state of page.states) await onState(state);
