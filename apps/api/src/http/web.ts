@@ -17,9 +17,19 @@ type Next = () => void;
 /** Addresses of the server, in any case, as the router matches them, and paths of files. */
 const NOT_A_SCREEN = /^\/(api|health)(\/|$)|\.[^/]*$/i;
 
-export function useContentSecurityPolicy(app: NestExpressApplication) {
+function isScreen(req: Req): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  try {
+    return !NOT_A_SCREEN.test(decodeURIComponent(req.path));
+  } catch {
+    return false; // malformed encoding
+  }
+}
+
+export function useSecurityHeaders(app: NestExpressApplication) {
   app.use((_req: Req, res: Res, next: Next) => {
     res.setHeader('Content-Security-Policy', CSP);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
   });
 }
@@ -29,8 +39,7 @@ export function serveWebApp(app: NestExpressApplication, dir: string) {
   app.useStaticAssets(dir);
   const index = resolve(dir, 'index.html');
   app.use((req: Req, res: Res, next: Next) => {
-    const isScreen = /^(GET|HEAD)$/.test(req.method) && !NOT_A_SCREEN.test(req.path);
-    if (isScreen) res.sendFile(index);
+    if (isScreen(req)) res.sendFile(index);
     else next();
   });
 }

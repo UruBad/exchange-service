@@ -1,10 +1,10 @@
 import { type SubmitEvent, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { ApiError, request, type TaskItem, type TaskView } from '../../api.js';
-import { Notice } from '../../components/Notice.js';
+import { ApiError, type TaskItem, type TaskView } from '../../api.js';
+import { FocusNotice } from '../../components/Notice.js';
 import { StatusBadge } from '../../components/StatusBadge.js';
 import { formatDateTime } from '../../format.js';
-import { useUser } from '../../session.js';
+import { useApi, useUser } from '../../session.js';
 import { type Draft, type TaskFields, useDraft } from '../../useDraft.js';
 
 const FIELDS = [
@@ -26,7 +26,8 @@ type Problem =
 type Props = { slot: string; initial: TaskFields; correctsTaskId?: string };
 
 export function TaskForm({ slot, initial, correctsTaskId }: Props) {
-  const { draft, setField, renewKey, clear } = useDraft(useUser().id, slot, initial);
+  const api = useApi();
+  const { draft, setField, renewKey, restart, clear } = useDraft(useUser().id, slot, initial);
   const navigate = useNavigate();
   const [sending, setSending] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
@@ -46,9 +47,8 @@ export function TaskForm({ slot, initial, correctsTaskId }: Props) {
   useEffect(() => {
     if (problem) problemRef.current?.focus();
   }, [problem]);
-  const focusFirstError = (found: FieldErrors) => {
-    const first = FIELDS.find((f) => found[f.name]);
-    const input = first && formRef.current?.elements.namedItem(first.name);
+  const focusField = (name: string | undefined) => {
+    const input = name && formRef.current?.elements.namedItem(name);
     if (input instanceof HTMLElement) input.focus();
   };
 
@@ -59,13 +59,11 @@ export function TaskForm({ slot, initial, correctsTaskId }: Props) {
     setProblem(null);
     setErrors({});
     try {
-      const { status, data } = await request<TaskView>('POST', '/api/tasks', {
-        body: {
-          ...sent.fields,
-          idempotency_key: sent.key,
-          ...(correctsTaskId ? { corrects_task_id: correctsTaskId } : {}),
-          ...(confirmSimilar ? { confirm_similar: true } : {}),
-        },
+      const { status, data } = await api.post<TaskView>('/api/tasks', {
+        ...sent.fields,
+        idempotency_key: sent.key,
+        ...(correctsTaskId ? { corrects_task_id: correctsTaskId } : {}),
+        ...(confirmSimilar ? { confirm_similar: true } : {}),
       });
       clear(sent);
       if (mounted.current) {
@@ -76,8 +74,8 @@ export function TaskForm({ slot, initial, correctsTaskId }: Props) {
       const found = fieldErrors(error);
       if (found) {
         setErrors(found);
-        focusFirstError(found);
-      } else if (error.status !== 401) {
+        focusField(FIELDS.find((f) => found[f.name])?.name);
+      } else if (error.status !== 401 && error.code !== 'SESSION_CHANGED') {
         setProblem(describe(error));
       }
     } finally {
@@ -128,14 +126,20 @@ export function TaskForm({ slot, initial, correctsTaskId }: Props) {
       })}
 
       {problem ? (
-        <Notice alert tone="warning" ref={problemRef}>
+        <FocusNotice tone="warning" ref={problemRef} titleId="problem-title" textId="problem-text">
           <ProblemText
             problem={problem}
             correctsTaskId={correctsTaskId}
             onSeparate={() => send(renewKey())}
+            onRestart={() => {
+              restart();
+              setProblem(null);
+              setErrors({});
+              focusField('title');
+            }}
             onConfirm={() => send(draft, true)}
           />
-        </Notice>
+        </FocusNotice>
       ) : null}
 
       <button type="submit" className="primary" disabled={sending}>
@@ -168,19 +172,23 @@ function ProblemText({
   problem,
   correctsTaskId,
   onSeparate,
+  onRestart,
   onConfirm,
 }: {
   problem: Problem;
   correctsTaskId: string | undefined;
   onSeparate: () => void;
+  onRestart: () => void;
   onConfirm: () => void;
 }) {
   switch (problem.kind) {
     case 'uncertain':
       return (
         <>
-          <strong>Сервис не подтвердил создание. Задание уже могло быть создано.</strong>
-          <p>
+          <strong id="problem-title">
+            Сервис не подтвердил создание. Задание уже могло быть создано.
+          </strong>
+          <p id="problem-text">
             Нажмите «Отправить задание» ещё раз. Это безопасно: второго задания не появится. Текст
             сохранён.
           </p>
@@ -189,24 +197,29 @@ function ProblemText({
     case 'key_reused':
       return (
         <>
-          <strong>Задание с прежним текстом уже создано.</strong>
-          <p>
+          <strong id="problem-title">Задание с прежним текстом уже создано.</strong>
+          <p id="problem-text">
             Предыдущая отправка дошла, а после неё текст изменился.{' '}
             <Link to={`/tasks/${problem.taskId}`}>Открыть созданное задание</Link>
           </p>
           {/* an original has at most one correction, so there is nothing to offer (A-08) */}
           {correctsTaskId ? null : (
-            <button type="button" onClick={onSeparate}>
-              Создать этот текст отдельным заданием
-            </button>
+            <div className="choices">
+              <button type="button" onClick={onSeparate}>
+                Создать этот текст отдельным заданием
+              </button>
+              <button type="button" onClick={onRestart}>
+                Начать заново
+              </button>
+            </div>
           )}
         </>
       );
     case 'similar':
       return (
         <>
-          <strong>Похожее задание уже есть.</strong>
-          <p>За последние 24 часа вы создали задание с тем же содержанием:</p>
+          <strong id="problem-title">Похожее задание уже есть.</strong>
+          <p id="problem-text">За последние 24 часа вы создали задание с тем же содержанием:</p>
           <ul className="similar">
             {problem.tasks.map((t) => (
               <li key={t.id}>
@@ -224,8 +237,8 @@ function ProblemText({
     case 'refused':
       return (
         <>
-          <strong>Задание не создано.</strong>
-          <p>{problem.message}</p>
+          <strong id="problem-title">Задание не создано.</strong>
+          <p id="problem-text">{problem.message}</p>
           {correctsTaskId ? (
             <p>
               <Link to={`/tasks/${correctsTaskId}`}>Открыть исходное задание</Link>

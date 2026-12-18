@@ -1,13 +1,24 @@
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useState } from 'react';
-import { ApiError, get, request, setUnauthorizedHandler, type User } from './api.js';
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
+import { ApiError, request, setSessionHandlers, type User } from './api.js';
 import { dropForeignDrafts } from './useDraft.js';
 
 type State =
   | { phase: 'loading' }
   | { phase: 'unavailable' }
   | { phase: 'guest'; why: 'new' | 'expired' | 'signed_out' }
-  /** `switched`: the previous user of this tab was another person. */
-  | { phase: 'user'; user: User; switched: boolean };
+  /**
+   * `switched`: the previous user of this tab was another person.
+   * `elsewhere`: that other person logged in from another tab.
+   */
+  | { phase: 'user'; user: User; switched: boolean; elsewhere: boolean };
 
 type Session = {
   state: State;
@@ -32,23 +43,39 @@ export function useUser(): User {
   return state.user;
 }
 
+/** Requests of a screen, bound to the user it is drawn for and not to whoever is logged in now. */
+export function useApi() {
+  const { id: userId } = useUser();
+  return useMemo(
+    () => ({
+      get: async <T,>(path: string, signal?: AbortSignal) =>
+        (await request<T>('GET', path, { userId, ...(signal ? { signal } : {}) })).data,
+      post: <T,>(path: string, body: unknown) => request<T>('POST', path, { userId, body }),
+    }),
+    [userId],
+  );
+}
+
+const whoAmI = async () => (await request<User>('GET', '/api/me')).data;
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State>({ phase: 'loading' });
 
-  const adopt = useCallback((user: User) => {
+  const adopt = useCallback((user: User, from: 'form' | 'cookie') => {
     const last = sessionStorage.getItem(LAST_USER);
     dropForeignDrafts(user.id);
     sessionStorage.setItem(LAST_USER, user.id);
+    const switched = last !== null && last !== user.id;
     setState((s) =>
       s.phase === 'user' && s.user.id === user.id
         ? s
-        : { phase: 'user', user, switched: last !== null && last !== user.id },
+        : { phase: 'user', user, switched, elsewhere: switched && from === 'cookie' },
     );
   }, []);
 
   const reload = useCallback(async () => {
     try {
-      adopt(await get<User>('/api/me'));
+      adopt(await whoAmI(), 'cookie');
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return; // handled below
       // a failed check does not take away a screen that is already open
@@ -57,11 +84,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [adopt]);
 
   useEffect(() => {
-    setUnauthorizedHandler(() =>
-      setState((s) =>
-        s.phase === 'guest' ? s : { phase: 'guest', why: s.phase === 'user' ? 'expired' : 'new' },
-      ),
-    );
+    setSessionHandlers({
+      unauthorized: () =>
+        setState((s) =>
+          s.phase === 'guest' ? s : { phase: 'guest', why: s.phase === 'user' ? 'expired' : 'new' },
+        ),
+      sessionChanged: () => {
+        // the old screen goes at once, even if the next request fails
+        setState({ phase: 'loading' });
+        void reload();
+      },
+    });
     void reload();
     // the cookie is shared: another person may have logged in from another tab
     const onReturn = () => {
@@ -77,12 +110,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const signIn = async (login: string, password: string) => {
     await request('POST', '/api/auth/login', { body: { login, password }, anonymous: true });
-    adopt(await get<User>('/api/me'));
+    adopt(await whoAmI(), 'form');
   };
   const signOut = async () => {
+    const userId = state.phase === 'user' ? state.user.id : '';
     try {
-      await request('POST', '/api/auth/logout', { body: {}, anonymous: true });
+      await request('POST', '/api/auth/logout', { body: {}, userId, anonymous: true });
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'SESSION_CHANGED') return; // not ours to end
       if (!(err instanceof ApiError) || err.status !== 401) throw err; // 401: already signed out
     }
     setState({ phase: 'guest', why: 'signed_out' });

@@ -1,19 +1,21 @@
 import { useCallback } from 'react';
 import { Link, useLocation, useParams } from 'react-router';
-import { get, type TaskView } from '../../api.js';
+import type { TaskView } from '../../api.js';
 import { Notice } from '../../components/Notice.js';
 import { PageTitle } from '../../components/PageTitle.js';
 import { FirstLoad, StaleNotice } from '../../components/Remote.js';
 import { StatusBadge } from '../../components/StatusBadge.js';
 import { formatDateTime } from '../../format.js';
+import { useApi } from '../../session.js';
 import { usePolling } from '../../usePolling.js';
 
 export function TaskCard() {
   const { id = '' } = useParams();
+  const api = useApi();
   const location = useLocation();
   const load = useCallback(
-    (signal: AbortSignal) => get<TaskView>(`/api/tasks/${encodeURIComponent(id)}`, signal),
-    [id],
+    (signal: AbortSignal) => api.get<TaskView>(`/api/tasks/${encodeURIComponent(id)}`, signal),
+    [api, id],
   );
   const { reload, ...loaded } = usePolling(load);
   const { data: task, error } = loaded;

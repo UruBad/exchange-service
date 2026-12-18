@@ -1,13 +1,15 @@
 import { type ReactNode, useState } from 'react';
 import { NavLink } from 'react-router';
 import { useSession, useUser } from '../session.js';
+import { Notice } from './Notice.js';
 
 export type NavItem = { to: string; label: string };
 
 export function Layout({ nav, children }: { nav: NavItem[]; children: ReactNode }) {
   const user = useUser();
-  const { signOut } = useSession();
+  const { state, signOut } = useSession();
   const [failed, setFailed] = useState(false);
+  const [noted, setNoted] = useState(false);
   const leave = async () => {
     setFailed(false);
     await signOut().catch(() => setFailed(true));
@@ -32,7 +34,20 @@ export function Layout({ nav, children }: { nav: NavItem[]; children: ReactNode 
           </div>
         </div>
       </header>
-      <main>{children}</main>
+      <main>
+        {state.phase === 'user' && state.elsewhere && !noted ? (
+          <Notice alert>
+            <p>
+              В этом браузере вошёл другой пользователь: {user.name}. Прежний экран закрыт, его
+              черновик удалён.
+            </p>
+            <button type="button" onClick={() => setNoted(true)}>
+              Понятно
+            </button>
+          </Notice>
+        ) : null}
+        {children}
+      </main>
     </>
   );
 }

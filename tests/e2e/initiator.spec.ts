@@ -8,16 +8,24 @@ import {
   freezeAnswers,
   insertTask,
   openOverdue,
+  problemOf,
   STATES,
   signIn,
   submitButton,
   submitLogin,
   tasksOf,
   test,
+  type User,
 } from './support.js';
 
 const rows = (page: Page) => page.locator('tbody tr');
 const rowOf = (page: Page, title: string) => rows(page).filter({ hasText: title });
+const signInOrOpen = async (page: Page, user: User, path: string) => {
+  await page.goto(path);
+  const login = page.getByLabel('Логин');
+  await expect(login.or(page.getByRole('button', { name: 'Выйти' }))).toBeVisible();
+  if (await login.isVisible()) await submitLogin(page, user);
+};
 const card = /\/tasks\/[0-9a-f-]{36}$/;
 
 test.describe('вход', () => {
@@ -104,9 +112,12 @@ test.describe('одно поручение, одно задание', () => {
     await submitButton(page).click();
     await server.reached();
     server.thaw();
-    const notice = page.getByRole('alert');
+    const notice = problemOf(page);
     await expect(notice).toContainText('уже могло быть создано', { timeout: 20_000 });
     await expect(notice).toContainText('второго задания не появится');
+    // announced once: it has the focus, so it is not an alert as well
+    await expect(notice).toBeFocused();
+    await expect(page.getByRole('alert')).toHaveCount(0);
     await expectForm(page, FIELDS);
     await submitButton(page).click();
     await expect(page).toHaveURL(card);
@@ -124,7 +135,7 @@ test.describe('одно поручение, одно задание', () => {
     await fillForm(page);
     await page.route('**/api/tasks', (route) => route.abort('connectionreset'));
     await submitButton(page).click();
-    await expect(page.getByRole('alert')).toContainText('второго задания не появится');
+    await expect(problemOf(page)).toContainText('второго задания не появится');
     await page.unrouteAll();
     await submitButton(page).click();
     await expect(page).toHaveURL(card);
@@ -194,7 +205,7 @@ test.describe('одно поручение, одно задание', () => {
     await page.reload();
     await page.getByLabel('Тема').fill('Совсем другая тема');
     await submitButton(page).click();
-    const notice = page.getByRole('alert');
+    const notice = problemOf(page);
     await expect(notice).toContainText('с прежним текстом');
     const [first] = await tasksOf(stack, author);
     await expect(notice.getByRole('link')).toHaveAttribute('href', `/tasks/${first?.id}`);
@@ -209,6 +220,65 @@ test.describe('одно поручение, одно задание', () => {
       'Совсем другая тема',
     ]);
     expect(new Set(server.keys).size).toBe(2);
+  });
+
+  test('тот же ключ, другой текст: «Начать заново» очищает черновик и берёт новый ключ', async ({
+    page,
+    stack,
+    author,
+  }) => {
+    await signIn(page, author, '/tasks/new');
+    const server = await freezeAnswers(page);
+    await fillForm(page);
+    await submitButton(page).click();
+    await server.reached();
+    server.thaw();
+    await page.reload();
+    await page.getByLabel('Тема').fill('Другая тема');
+    await submitButton(page).click();
+    await problemOf(page).getByRole('button', { name: 'Начать заново' }).click();
+    const empty = { title: '', object_code: '', instructions: '' };
+    await expectForm(page, empty);
+    await expect(problemOf(page)).toHaveCount(0);
+    await expect(page.getByLabel('Тема')).toBeFocused();
+    await page.reload();
+    await expectForm(page, empty);
+    expect(await tasksOf(stack, author)).toHaveLength(1);
+    expect(new Set(server.keys).size).toBe(1);
+    await fillForm(page, { title: 'Новое поручение' });
+    await submitButton(page).click();
+    await expect(page).toHaveURL(card);
+    expect(await tasksOf(stack, author)).toHaveLength(2);
+    expect(new Set(server.keys).size).toBe(2);
+  });
+
+  test('испорченный черновик в хранилище: пустая форма, отправка работает', async ({
+    page,
+    stack,
+    author,
+  }) => {
+    const key = '0b7f2f2e-8c1c-4c55-9d59-0f6d7a3f1c11';
+    const good = { userId: author.id, key, fields: FIELDS };
+    await signIn(page, author);
+    for (const bad of [
+      'не JSON',
+      '[]',
+      '"text"',
+      JSON.stringify({ ...good, key: 'x' }),
+      JSON.stringify({ ...good, fields: { ...FIELDS, title: 5 } }),
+      JSON.stringify({ ...good, fields: { title: 'только тема' } }),
+      JSON.stringify({ ...good, fields: { ...FIELDS, confirm_similar: true } }),
+    ]) {
+      await page.evaluate((value) => sessionStorage.setItem('draft:new', value), bad);
+      await page.goto('/tasks/new');
+      await expectForm(page, { title: '', object_code: '', instructions: '' });
+    }
+    await fillForm(page);
+    await submitButton(page).click();
+    await expect(page).toHaveURL(card);
+    const tasks = await tasksOf(stack, author);
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]?.idempotency_key).not.toBe(key);
   });
 
   test('похожее задание: предупреждение со ссылкой, по согласию второе', async ({
@@ -227,7 +297,7 @@ test.describe('одно поручение, одно задание', () => {
     server.thaw();
     await fillForm(page);
     await submitButton(page).click();
-    const notice = page.getByRole('alert');
+    const notice = problemOf(page);
     await expect(notice).toContainText('Похожее задание уже есть');
     await expect(notice.getByRole('link', { name: FIELDS.title })).toHaveAttribute(
       'href',
@@ -239,6 +309,97 @@ test.describe('одно поручение, одно задание', () => {
     expect(await tasksOf(stack, author)).toHaveLength(2);
     expect(server.keys).toHaveLength(2);
     expect(new Set(server.keys).size).toBe(1);
+  });
+});
+
+/** Focus and visibility events never reach the page, as with two windows side by side. */
+const withoutFocusEvents = (page: Page) =>
+  page.addInitScript(() => {
+    const stop = (e: Event) => e.stopImmediatePropagation();
+    window.addEventListener('focus', stop, true);
+    window.addEventListener('visibilitychange', stop, true);
+  });
+
+test.describe('в соседней вкладке вошёл другой пользователь', () => {
+  const NAME = 'Павел Другой';
+  const takeOver = async (other: Page, user: User) => {
+    await other.goto('/tasks');
+    await other.getByRole('button', { name: 'Выйти' }).click();
+    await submitLogin(other, user);
+    await expect(other.getByText(NAME)).toBeVisible();
+  };
+
+  test('отправка формы: задания нет ни у кого, экран переключился', async ({
+    page,
+    context,
+    stack,
+    author,
+    newUser,
+  }) => {
+    await withoutFocusEvents(page);
+    await signIn(page, author, '/tasks/new');
+    await fillForm(page, { title: 'Личное поручение' });
+    const second = await newUser('initiator', NAME);
+    await takeOver(await context.newPage(), second);
+    await expect(page.getByText('Мария Тестова')).toBeVisible(); // nothing noticed yet
+    await submitButton(page).click();
+    await expect(page.getByRole('banner')).toContainText(NAME);
+    await expect(page.getByRole('alert')).toContainText('вошёл другой пользователь');
+    await expectForm(page, { title: '', object_code: '', instructions: '' });
+    expect(await tasksOf(stack, author)).toHaveLength(0);
+    expect(await tasksOf(stack, second)).toHaveLength(0);
+    expect(await page.evaluate(() => JSON.stringify({ ...sessionStorage }))).not.toContain(
+      'Личное поручение',
+    );
+    await page.getByRole('button', { name: 'Понятно' }).click();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+
+  test('список: чужие строки не появляются под прежним именем', async ({
+    page,
+    context,
+    stack,
+    author,
+    newUser,
+  }) => {
+    await withoutFocusEvents(page);
+    const second = await newUser('initiator', NAME);
+    await insertTask(stack, author, 'Строка первого', STATES.accepted);
+    await insertTask(stack, second, 'Строка второго', STATES.accepted);
+    await signIn(page, author);
+    await expect(rowOf(page, 'Строка первого')).toBeVisible();
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      Object.assign(window, { seen });
+      new MutationObserver(() => {
+        const text = document.body.textContent;
+        const names = ['Мария Тестова', 'Павел Другой'].filter((n) => text.includes(n));
+        const rows = ['Строка первого', 'Строка второго'].filter((r) => text.includes(r));
+        seen.push([...names, ...rows].join('+'));
+      }).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    await takeOver(await context.newPage(), second);
+    await expect(rowOf(page, 'Строка второго')).toBeVisible();
+    await expect(page.getByRole('banner')).toContainText(NAME);
+    const seen = await page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+    expect(seen.filter((s) => /Мария.*второго|Павел.*первого/.test(s))).toEqual([]);
+    expect(seen).toContain('Павел Другой+Строка второго');
+  });
+
+  test('выход с прежнего экрана не завершает чужую сессию', async ({
+    page,
+    context,
+    author,
+    newUser,
+  }) => {
+    await withoutFocusEvents(page);
+    await signIn(page, author, '/tasks/new');
+    const other = await context.newPage();
+    await takeOver(other, await newUser('initiator', NAME));
+    await page.getByRole('button', { name: 'Выйти' }).click();
+    await expect(page.getByRole('banner')).toContainText(NAME);
+    await other.reload();
+    await expect(other.getByRole('banner')).toContainText(NAME);
   });
 });
 
@@ -343,11 +504,11 @@ test.describe('исход задания', () => {
       await route.abort('connectionreset');
     });
     await submitButton(page).click();
-    await expect(page.getByRole('alert')).toContainText('уже могло быть создано');
+    await expect(problemOf(page)).toContainText('уже могло быть создано');
     await page.unrouteAll();
     await page.getByLabel('Тема').fill('Исправлено ещё раз');
     await submitButton(page).click();
-    const notice = page.getByRole('alert');
+    const notice = problemOf(page);
     await expect(notice).toContainText('с прежним текстом');
     await expect(notice.getByRole('button')).toHaveCount(0);
     const correction = (await tasksOf(stack, author)).find((t) => t.corrects_task_id === id);
@@ -449,6 +610,38 @@ test.describe('исход задания', () => {
     await expect(page.getByText('<script>window.hacked=1</script>')).toBeVisible();
     await expect(page.locator('img')).toHaveCount(0);
     expect(await page.evaluate(() => 'hacked' in window)).toBe(false);
+  });
+
+  test('новый адрес никогда не показывает прежнее задание', async ({ page, stack, author }) => {
+    const [a, b] = [
+      await insertTask(stack, author, 'Первое', STATES.failed),
+      await insertTask(stack, author, 'Второе', STATES.failed),
+    ];
+    // what is on the screen at the moment the next task is asked for
+    await page.addInitScript(() => {
+      const seen: string[] = [];
+      Object.assign(window, { seen });
+      const original = window.fetch;
+      window.fetch = (...args) => {
+        const field = document.querySelector<HTMLInputElement>('#title');
+        const text = document.querySelector('main')?.textContent ?? '';
+        seen.push(`${location.pathname} ${args[0]} ${text} ${field?.value ?? ''}`);
+        return original(...args);
+      };
+    });
+    for (const suffix of ['', '/correct']) {
+      await signInOrOpen(page, author, `/tasks/${a}${suffix}`);
+      await expect(page.getByText('Первое').first()).toBeVisible();
+      await page.evaluate((path) => {
+        history.pushState({}, '', path);
+        window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+      }, `/tasks/${b}${suffix}`);
+      await expect(page.getByText('Второе').first()).toBeVisible();
+      const seen = await page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+      const asked = seen.filter((s) => s.startsWith(`/tasks/${b}${suffix} /api/tasks/${b}`));
+      expect(asked.length).toBeGreaterThan(0);
+      expect(asked.filter((s) => s.includes('Первое'))).toEqual([]);
+    }
   });
 
   test('чужое и несуществующее задание: не найдено', async ({ page, stack, author, newUser }) => {
@@ -635,4 +828,32 @@ test.describe('отчёт', () => {
     await page.getByLabel('По дату').fill('2026-03-13');
     await expect(page.getByText('За этот период подтверждённых выполнений нет')).toBeVisible();
   });
+});
+
+test.describe('отчёт в дни перевода часов', () => {
+  test.use({ timezoneId: 'Europe/Berlin' });
+
+  for (const { day, hours, from, to } of [
+    { day: '2026-03-29', hours: 23, from: '2026-03-28T23:00:00Z', to: '2026-03-29T22:00:00Z' },
+    { day: '2026-10-25', hours: 25, from: '2026-10-24T22:00:00Z', to: '2026-10-25T23:00:00Z' },
+  ]) {
+    test(`${day}: ${hours} ч, ни часом больше или меньше`, async ({ page, stack, author }) => {
+      const [start, end] = [Date.parse(from), Date.parse(to)];
+      expect((end - start) / 3_600_000).toBe(hours);
+      for (const [title, at] of [
+        ['До начала', start - 1],
+        ['В начале', start],
+        ['В конце', end - 1],
+        ['После конца', end],
+      ] as const) {
+        await insertTask(stack, author, title, {
+          ...STATES.succeeded,
+          confirmed_at: new Date(at),
+        });
+      }
+      await signIn(page, author, `/report?from=${day}&to=${day}`);
+      await expect(page.getByText('Выполнено заданий: 2')).toBeVisible();
+      expect(await rows(page).getByRole('link').allInnerTexts()).toEqual(['В конце', 'В начале']);
+    });
+  }
 });

@@ -10,7 +10,7 @@ export type Fields = { title: string; object_code: string; instructions: string 
 /** The full stack with its loops on; every test gets an author of its own. */
 export const test = base.extend<
   { author: User; client: Client },
-  { stack: Stack; newUser: (role?: 'initiator' | 'operator') => Promise<User> }
+  { stack: Stack; newUser: (role?: 'initiator' | 'operator', name?: string) => Promise<User> }
 >({
   stack: [
     // biome-ignore lint/correctness/noEmptyPattern: Playwright requires the pattern
@@ -30,13 +30,13 @@ export const test = base.extend<
   ],
   newUser: [
     async ({ stack }, use) => {
-      await use(async (role = 'initiator') => {
+      await use(async (role = 'initiator', name = 'Мария Тестова') => {
         const login = `user-${randomUUID()}`;
         const { rows } = await stack.appOwnerDb.query(
           `INSERT INTO users (login, name, role, password_hash)
-           SELECT $1, 'Мария Тестова', $2, password_hash FROM users WHERE login = 'anna'
+           SELECT $1, $3, $2, password_hash FROM users WHERE login = 'anna'
            RETURNING id`,
-          [login, role],
+          [login, role, name],
         );
         return { id: rows[0].id, login };
       });
@@ -68,6 +68,9 @@ export async function signIn(page: Page, user: User, path = '/tasks') {
 }
 
 export const submitButton = (page: Page) => page.getByRole('button', { name: 'Отправить задание' });
+
+/** The answer of the form to a submit; it takes the focus instead of being an alert. */
+export const problemOf = (page: Page) => page.locator('form').getByRole('group');
 
 export async function fillForm(page: Page, fields: Partial<Fields> = {}) {
   const all = { ...FIELDS, ...fields };

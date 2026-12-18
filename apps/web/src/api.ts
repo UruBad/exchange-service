@@ -39,18 +39,26 @@ export class ApiError extends Error {
   }
 }
 
-let onUnauthorized = () => {};
-export const setUnauthorizedHandler = (handler: () => void) => {
-  onUnauthorized = handler;
+type Handlers = { unauthorized(): void; sessionChanged(): void };
+let handlers: Handlers = { unauthorized() {}, sessionChanged() {} };
+export const setSessionHandlers = (next: Handlers) => {
+  handlers = next;
 };
 
-type Options = { body?: unknown; signal?: AbortSignal; anonymous?: boolean };
+type Options = {
+  body?: unknown;
+  signal?: AbortSignal;
+  /** The user whose screen sends the request; the server refuses it for anyone else. */
+  userId?: string;
+  /** Signing in and out: 401 is an answer here, not the end of the session. */
+  anonymous?: boolean;
+};
 
-/** The only way to the server. Any 401 also ends the session, except for `anonymous` requests. */
+/** The only way to the server. Screens behind the login call it through `useApi`. */
 export async function request<T>(
   method: 'GET' | 'POST',
   path: string,
-  { body, signal, anonymous = false }: Options = {},
+  { body, signal, userId, anonymous = false }: Options = {},
 ): Promise<{ status: number; data: T }> {
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   let status: number;
@@ -59,7 +67,10 @@ export async function request<T>(
     const res = await fetch(path, {
       method,
       cache: 'no-store',
-      headers: method === 'POST' ? { 'content-type': 'application/json' } : {},
+      headers: {
+        ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+        ...(userId ? { 'x-expected-user': userId } : {}),
+      },
       body: body === undefined ? null : JSON.stringify(body),
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
@@ -75,11 +86,13 @@ export async function request<T>(
     if (status < 400) throw new ApiError(0);
   }
   if (status >= 400) {
-    if (status === 401 && !anonymous) onUnauthorized();
-    throw new ApiError(status, data !== null && typeof data === 'object' ? { ...data } : {});
+    const error = new ApiError(
+      status,
+      data !== null && typeof data === 'object' ? { ...data } : {},
+    );
+    if (status === 401 && !anonymous) handlers.unauthorized();
+    if (error.code === 'SESSION_CHANGED') handlers.sessionChanged();
+    throw error;
   }
   return { status, data: data as T };
 }
-
-export const get = async <T>(path: string, signal?: AbortSignal) =>
-  (await request<T>('GET', path, signal ? { signal } : {})).data;

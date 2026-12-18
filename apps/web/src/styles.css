@@ -299,6 +299,12 @@ textarea:read-only {
   border-left-color: var(--success);
 }
 
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .similar {
   margin: 0 0 12px;
   padding: 0;

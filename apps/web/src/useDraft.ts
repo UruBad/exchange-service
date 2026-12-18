@@ -6,10 +6,28 @@ export type Draft = { userId: string; key: string; fields: TaskFields };
 
 const PREFIX = 'draft:';
 
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const hasOnlyStrings = (v: unknown, names: string[]) =>
+  isRecord(v) &&
+  Object.keys(v).length === names.length &&
+  names.every((name) => typeof v[name] === 'string');
+
+/** Exactly the shape that `write` leaves; the fields go to the server as they are. */
+function isDraft(v: unknown): v is Draft {
+  return (
+    isRecord(v) &&
+    typeof v.userId === 'string' &&
+    typeof v.key === 'string' &&
+    UUID.test(v.key) &&
+    hasOnlyStrings(v.fields, ['title', 'object_code', 'instructions'])
+  );
+}
+
 function read(name: string, userId: string): Draft | null {
   try {
-    const draft = JSON.parse(sessionStorage.getItem(name) ?? 'null') as Draft | null;
-    return draft?.userId === userId && draft.key && draft.fields ? draft : null;
+    const draft: unknown = JSON.parse(sessionStorage.getItem(name) ?? 'null');
+    return isDraft(draft) && draft.userId === userId ? draft : null;
   } catch {
     return null;
   }
@@ -32,7 +50,8 @@ export function dropForeignDrafts(userId: string) {
 
 /**
  * Fields and idempotency key of one form. They outlive a reload, a failed request and a new login
- * of the same user. Only `clear`, which the form calls after 200 or 201, removes them.
+ * of the same user. `clear`, which the form calls after 200 or 201, removes them; the user can also
+ * take a new key with `renewKey` or `restart`.
  */
 export function useDraft(userId: string, slot: string, initial: TaskFields) {
   const name = PREFIX + slot;
@@ -54,6 +73,8 @@ export function useDraft(userId: string, slot: string, initial: TaskFields) {
       save({ ...draft, fields: { ...draft.fields, [field]: value } }),
     /** A separate task: only on an explicit decision of the user. */
     renewKey: () => save({ ...draft, key: crypto.randomUUID() }),
+    /** Forgets the text and takes a new key: also only on an explicit decision. */
+    restart: () => save({ userId, key: crypto.randomUUID(), fields: initial }),
     /** Removes the draft that was sent, but not one that the user has changed since. */
     clear: (sent: Draft) => {
       if (JSON.stringify(read(name, userId)) === JSON.stringify(sent)) {

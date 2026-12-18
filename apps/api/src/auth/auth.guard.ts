@@ -1,5 +1,6 @@
 import {
   type CanActivate,
+  ConflictException,
   type ExecutionContext,
   ForbiddenException,
   Inject,
@@ -23,6 +24,9 @@ type Req = {
   user?: AuthUser;
   sessionToken?: string;
 };
+
+/** The user whose name is on the screen that sends the request. Optional. */
+export const EXPECTED_USER_HEADER = 'x-expected-user';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
@@ -81,6 +85,14 @@ export class AuthGuard implements CanActivate {
     const token = readCookie(req.headers.cookie, COOKIE_NAME);
     const user = token ? await this.auth.userForToken(token) : null;
     if (!token || !user) throw new UnauthorizedException('Нужно войти');
+    // The browser has one session cookie for all tabs. This guards against confusion, not attack.
+    const expected = req.headers[EXPECTED_USER_HEADER];
+    if (expected !== undefined && expected !== user.id) {
+      throw new ConflictException({
+        code: 'SESSION_CHANGED',
+        message: 'В этом браузере вошёл другой пользователь',
+      });
+    }
     if (!roles.includes(user.role)) throw new ForbiddenException('Недостаточно прав');
     req.user = user;
     req.sessionToken = token;

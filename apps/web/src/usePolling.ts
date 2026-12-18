@@ -4,14 +4,17 @@ import { ApiError } from './api.js';
 const REFRESH_MS = 3000;
 
 export type Loaded<T> = { data: T | null; error: ApiError | null; at: Date | null };
+type State<T> = Loaded<T> & { load: Step<T> | null };
 type Step<T> = (signal: AbortSignal, previous: T | null) => Promise<T>;
+
+const NOTHING = { data: null, error: null, at: null };
 
 /**
  * Loads now and then every 3 s, except in a hidden tab. A failure keeps the last data and sets
  * `error` until the next success. `load` must be stable; a new one starts from scratch.
  */
 export function usePolling<T>(load: Step<T>, { once = false } = {}) {
-  const [state, setState] = useState<Loaded<T>>({ data: null, error: null, at: null });
+  const [state, setState] = useState<State<T>>({ ...NOTHING, load });
   const runRef = useRef<(step: Step<T>) => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -28,11 +31,11 @@ export function usePolling<T>(load: Step<T>, { once = false } = {}) {
         const next = await step(mine.signal, data);
         if (running !== mine) return;
         data = next;
-        setState({ data, error: null, at: new Date() });
+        setState({ data, error: null, at: new Date(), load });
       } catch (err) {
         if (running !== mine) return;
         const error = err instanceof ApiError ? err : new ApiError(0);
-        setState((s) => ({ ...s, error }));
+        setState((s) => ({ ...(s.load === load ? s : { ...NOTHING, load }), error }));
       }
       running = null;
       if (!once && document.visibilityState === 'visible') {
@@ -45,7 +48,6 @@ export function usePolling<T>(load: Step<T>, { once = false } = {}) {
     };
 
     runRef.current = run;
-    setState({ data: null, error: null, at: null });
     void run(load);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
@@ -56,8 +58,12 @@ export function usePolling<T>(load: Step<T>, { once = false } = {}) {
     };
   }, [load, once]);
 
+  // what another `load` has brought must not be drawn even once
+  const { data, error, at } = state.load === load ? state : NOTHING;
   return {
-    ...state,
+    data,
+    error,
+    at,
     reload: () => runRef.current(load),
     /** Another step over the same data, for example the next page. It replaces a refresh on the way. */
     update: useCallback((step: Step<T>) => runRef.current(step), []),

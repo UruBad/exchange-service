@@ -338,3 +338,68 @@ describe('сбой базы данных', () => {
     expect(status).toBe(200);
   });
 });
+
+describe('X-Expected-User: запрос с экрана другого пользователя', () => {
+  const rowsIn = async () =>
+    (
+      await stack.appOwnerDb.query(
+        `SELECT (SELECT count(*)::int FROM tasks) AS tasks,
+                (SELECT count(*)::int FROM operations) AS operations,
+                (SELECT count(*)::int FROM outbox) AS outbox,
+                (SELECT count(*)::int FROM audit_log) AS audit,
+                (SELECT count(*)::int FROM sessions) AS sessions`,
+      )
+    ).rows[0];
+
+  test('совпал или отсутствует: как обычно; не совпал: 409 и ничего не исполнено', async () => {
+    const anna = await loginAs(stack, 'anna');
+    const olga = await loginAs(stack, 'olga');
+    const idOf = async (c: Client) => ((await c.get('/api/me')).body as { id: string }).id;
+    const [annaId, olgaId] = [await idOf(anna), await idOf(olga)];
+    const send = (client: Client, method: string, path: string, expected?: string) =>
+      fetch(`${stack.apiUrl}${path}`, {
+        method,
+        headers: {
+          'content-type': 'application/json',
+          cookie: client.cookie,
+          ...(expected === undefined ? {} : { 'x-expected-user': expected }),
+        },
+        ...(method === 'POST' ? { body: JSON.stringify(task()) } : {}),
+      }).then(readReply);
+    const task = () => ({
+      idempotency_key: crypto.randomUUID(),
+      title: 'Осмотр',
+      object_code: 'OBJ-1001',
+      instructions: crypto.randomUUID(),
+    });
+
+    for (const expected of [annaId, undefined]) {
+      expect((await send(anna, 'GET', '/api/tasks', expected)).status).toBe(200);
+      expect((await send(anna, 'POST', '/api/tasks', expected)).status).toBe(201);
+    }
+    const before = await rowsIn();
+    for (const expected of [olgaId, 'anna', '']) {
+      for (const [method, path] of [
+        ['GET', '/api/tasks'],
+        ['POST', '/api/tasks'],
+        ['POST', '/api/auth/logout'],
+      ] as const) {
+        const res = await send(anna, method, path, expected);
+        expect(res.status, `${method} ${path} ${expected}`).toBe(409);
+        expect(res.body).toMatchObject({ code: 'SESSION_CHANGED' });
+        expect(JSON.stringify(res.body)).not.toContain('items');
+      }
+    }
+    // the changed session matters more than the role of its new owner
+    expect((await send(olga, 'GET', '/api/tasks', annaId)).body).toMatchObject({
+      code: 'SESSION_CHANGED',
+    });
+    expect(await rowsIn()).toEqual(before);
+    expect((await anna.get('/api/me')).status).toBe(200);
+    // without a session it is still 401
+    const guest = await fetch(`${stack.apiUrl}/api/tasks`, {
+      headers: { 'x-expected-user': annaId },
+    });
+    expect(guest.status).toBe(401);
+  });
+});

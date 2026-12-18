@@ -1,18 +1,20 @@
 import { useCallback } from 'react';
 import { Link, useParams } from 'react-router';
-import { get, type TaskView } from '../../api.js';
+import type { TaskView } from '../../api.js';
 import { Notice } from '../../components/Notice.js';
 import { PageTitle } from '../../components/PageTitle.js';
 import { FirstLoad } from '../../components/Remote.js';
+import { useApi } from '../../session.js';
 import { usePolling } from '../../usePolling.js';
 import { TaskNotFound } from './TaskCard.js';
 import { TaskForm } from './TaskForm.js';
 
 export function CorrectTask() {
   const { id = '' } = useParams();
+  const api = useApi();
   const load = useCallback(
-    (signal: AbortSignal) => get<TaskView>(`/api/tasks/${encodeURIComponent(id)}`, signal),
-    [id],
+    (signal: AbortSignal) => api.get<TaskView>(`/api/tasks/${encodeURIComponent(id)}`, signal),
+    [api, id],
   );
   // once: nothing may change under the hands of a person who is typing
   const { data: original, error, reload } = usePolling(load, { once: true });

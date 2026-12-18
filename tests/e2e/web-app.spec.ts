@@ -9,6 +9,8 @@ test.describe('раздача веб-приложения', () => {
     '/API/unknown',
     '/api/tasks/x/y',
     '/health/unknown',
+    '/Health',
+    '/%61pi/x',
   ]) {
     test(`${path}: 404 в JSON, а не страница`, async ({ request }) => {
       const res = await request.get(path, { headers: HTML });
@@ -46,6 +48,7 @@ test.describe('раздача веб-приложения', () => {
     });
     const res = await page.goto('/');
     const policy = res?.headers()['content-security-policy'] ?? '';
+    expect(res?.headers()['x-content-type-options']).toBe('nosniff');
     expect(policy).toContain("default-src 'self'");
     expect(policy).not.toMatch(/unsafe|https?:|\*|data:/);
     await signIn(page, author);
