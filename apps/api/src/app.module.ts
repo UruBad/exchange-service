@@ -3,6 +3,7 @@ import { authControllers, authProviders } from './auth/auth.module.js';
 import { CONFIG, type Config, loadConfig } from './config.js';
 import { DB_POOL, HealthController, PoolShutdown } from './db/health.js';
 import { createPool } from './db/pool.js';
+import { taskControllers, taskProviders } from './tasks/tasks.module.js';
 
 const providers = [
   { provide: CONFIG, useFactory: (): Config => loadConfig() },
@@ -11,8 +12,11 @@ const providers = [
   ...authProviders,
 ];
 
-/** HTTP process: later tasks add tasks, callbacks and operator routes here. */
-@Module({ controllers: [HealthController, ...authControllers], providers })
+/** HTTP process: later tasks add callbacks and operator routes here. */
+@Module({
+  controllers: [HealthController, ...authControllers, ...taskControllers],
+  providers: [...providers, ...taskProviders],
+})
 export class AppModule {}
 
 /** Worker process: only health checks for now; the delivery loop arrives in a later task. */

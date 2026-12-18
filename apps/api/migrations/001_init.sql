@@ -33,14 +33,17 @@ CREATE TABLE tasks (
   object_code     text NOT NULL,
   instructions    text NOT NULL,
   idempotency_key text NOT NULL,
+  -- What the idempotency key stands for: title, object_code, instructions, corrects_task_id.
   content_hash    text NOT NULL,
+  -- For the "similar task" warning only: title, object_code, instructions.
+  similarity_hash text NOT NULL,
   corrects_task_id uuid REFERENCES tasks (id),
   created_at      timestamptz NOT NULL DEFAULT now(),
   UNIQUE (author_id, idempotency_key),
   UNIQUE (corrects_task_id)
 );
 CREATE INDEX tasks_author_created_idx ON tasks (author_id, created_at DESC, id DESC);
-CREATE INDEX tasks_author_hash_idx ON tasks (author_id, content_hash, created_at DESC);
+CREATE INDEX tasks_author_similarity_idx ON tasks (author_id, similarity_hash, created_at DESC);
 
 -- The id doubles as the permanent external operation_id.
 CREATE TABLE operations (
@@ -130,6 +133,10 @@ CREATE TABLE audit_log (
   actor_kind   text NOT NULL CHECK (actor_kind IN ('user', 'system')),
   actor_id     uuid REFERENCES users (id),
   actor_name   text CHECK (actor_name IN ('worker', 'callback', 'reconciler')),
+  -- What the record is about.
+  entity       text NOT NULL,
+  entity_id    text NOT NULL,
+  -- Optional grouping key: one query returns the whole history of an operation.
   operation_id uuid REFERENCES operations (id),
   action       text NOT NULL,
   source       text CHECK (source IN ('send_response', 'callback', 'state_query', 'reconciliation')),
@@ -159,6 +166,7 @@ CREATE TABLE discrepancies (
   UNIQUE (external_operation_id, kind, fingerprint)
 );
 CREATE INDEX discrepancies_open_idx ON discrepancies (opened_at) WHERE status = 'open';
+CREATE INDEX discrepancies_operation_idx ON discrepancies (operation_id);
 
 CREATE TABLE reconciliation_runs (
   id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),

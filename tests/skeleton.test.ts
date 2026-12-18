@@ -37,8 +37,8 @@ async function operationId(): Promise<string> {
     [`u-${Math.random()}`],
   );
   const { rows: t } = await stack.appOwnerDb.query(
-    `INSERT INTO tasks (author_id, title, object_code, instructions, idempotency_key, content_hash)
-     VALUES ($1, 't', 'OBJ-1001', 'i', $2, 'h') RETURNING id`,
+    `INSERT INTO tasks (author_id, title, object_code, instructions, idempotency_key, content_hash, similarity_hash)
+     VALUES ($1, 't', 'OBJ-1001', 'i', $2, 'h', 's') RETURNING id`,
     [u[0].id, `k-${Math.random()}`],
   );
   const { rows: o } = await stack.appOwnerDb.query(
@@ -109,7 +109,8 @@ describe('skeleton', () => {
   test('app_runtime не может изменить audit_log', async () => {
     const opId = await operationId();
     await stack.appDb.query(
-      `INSERT INTO audit_log (operation_id, actor_kind, actor_name, action) VALUES ($1, 'system', 'worker', 'test')`,
+      `INSERT INTO audit_log (operation_id, entity, entity_id, actor_kind, actor_name, action)
+       VALUES ($1, 'operation', $1::uuid::text, 'system', 'worker', 'test')`,
       [opId],
     );
     const { rows } = await stack.appDb.query('SELECT count(*)::int AS n FROM audit_log');

@@ -6,6 +6,7 @@
       "!**/node_modules",
       "!**/dist",
       "!docs",
+      "!agent-sessions",
       "!scripts/agent-sessions",
       "!.superpowers",
       "!.claude",
