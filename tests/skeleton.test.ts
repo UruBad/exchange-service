@@ -57,19 +57,27 @@ describe('skeleton', () => {
     expect(await status(stack.workerUrl as string)).toBe(200);
     expect((await fetch(`${stack.apiUrl}/health/live`)).status).toBe(200);
 
-    await stack.stopDb('app');
-    await stack.stopDb('emulator');
-    expect(await waitFor(async () => (await status(stack.apiUrl)) === 503)).toBe(true);
-    expect(await status(stack.workerUrl as string)).toBe(503);
-    expect(await waitFor(async () => (await status(stack.emulatorUrl)) === 503)).toBe(true);
-    expect((await fetch(`${stack.apiUrl}/health/live`)).status).toBe(200);
+    try {
+      await stack.stopDb('app');
+      await stack.stopDb('emulator');
+      expect(await waitFor(async () => (await status(stack.apiUrl)) === 503)).toBe(true);
+      expect(await status(stack.workerUrl as string)).toBe(503);
+      expect(await waitFor(async () => (await status(stack.emulatorUrl)) === 503)).toBe(true);
+      expect((await fetch(`${stack.apiUrl}/health/live`)).status).toBe(200);
 
-    await stack.startDb('app');
-    await stack.startDb('emulator');
-    // recovery without restarting any process
-    expect(await waitFor(async () => (await status(stack.apiUrl)) === 200)).toBe(true);
-    expect(await waitFor(async () => (await status(stack.workerUrl as string)) === 200)).toBe(true);
-    expect(await waitFor(async () => (await status(stack.emulatorUrl)) === 200)).toBe(true);
+      await stack.startDb('app');
+      await stack.startDb('emulator');
+      // recovery without restarting any process
+      expect(await waitFor(async () => (await status(stack.apiUrl)) === 200)).toBe(true);
+      expect(await waitFor(async () => (await status(stack.workerUrl as string)) === 200)).toBe(
+        true,
+      );
+      expect(await waitFor(async () => (await status(stack.emulatorUrl)) === 200)).toBe(true);
+    } finally {
+      // never leave the shared stack with stopped databases, whatever failed above
+      await stack.startDb('app');
+      await stack.startDb('emulator');
+    }
     await worker.kill('SIGTERM');
   });
 
@@ -88,7 +96,7 @@ describe('skeleton', () => {
     await writeFile(join(dir, '001_a.sql'), 'CREATE TABLE zz_a (id int);');
     await writeFile(join(dir, '002_b.sql'), 'CREATE TABLE zz_b (id int);');
     const owner = stack.appOwnerDb.options.connectionString as string;
-    const results = await Promise.all([migrate(owner, dir), migrate(owner, dir)]);
+    const results = await Promise.all([1, 2, 3, 4, 5].map(() => migrate(owner, dir)));
     expect(results.flat().sort()).toEqual(['001_a.sql', '002_b.sql']);
     await stack.appOwnerDb.query('DROP TABLE zz_a, zz_b');
     await stack.appOwnerDb.query(
