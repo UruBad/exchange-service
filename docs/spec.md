@@ -1,6 +1,6 @@
 # Спека: обмен с внешней системой
 
-Статус: **черновик, ждёт подтверждения кандидата**. Решения: [decisions.md](decisions.md). Архитектура и протоколы: [target-design.md](architecture/target-design.md).
+Статус: подтверждена кандидатом 2026-12-18 19:52 +04:00. Решения: [decisions.md](decisions.md). Архитектура и протоколы: [target-design.md](architecture/target-design.md).
 
 ## 1. Зачем
 

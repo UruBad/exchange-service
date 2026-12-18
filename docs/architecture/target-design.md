@@ -1,6 +1,6 @@
 # Целевая архитектура
 
-Статус: предложение к спеке [spec.md](../spec.md). Решения: [decisions.md](../decisions.md).
+Статус: принято вместе со спекой [spec.md](../spec.md). Решения: [decisions.md](../decisions.md).
 
 ## 1. Границы
 
