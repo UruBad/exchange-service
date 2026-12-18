@@ -148,7 +148,11 @@ async function waitLive(url: string, child: Child, timeoutMs = 60_000) {
 }
 
 export async function startStack(
-  opts: { emulator?: boolean; emulatorEnv?: Record<string, string> } = {},
+  opts: {
+    emulator?: boolean;
+    emulatorEnv?: Record<string, string>;
+    apiEnv?: Record<string, string>;
+  } = {},
 ): Promise<Stack> {
   const withEmulator = opts.emulator ?? true;
   const [app, emu] = await Promise.all([
@@ -190,7 +194,11 @@ export async function startStack(
       CALLBACK_SECRET,
     };
 
-    const apiChild = launch('apps/api/src/main.ts', { ...appEnv, PORT: String(apiPort) }, 'api');
+    const apiChild = launch(
+      'apps/api/src/main.ts',
+      { ...appEnv, PORT: String(apiPort), ...opts.apiEnv },
+      'api',
+    );
     children.push(apiChild);
 
     const startEmu = (port = emulatorPort, env: Record<string, string> = {}) => {
