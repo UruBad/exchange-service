@@ -1,4 +1,5 @@
 import type { DiscrepancyKind } from '../exchange/discrepancies.js';
+import type { Command } from './allowed.js';
 
 /** What the other side and our rules say about the operation of a row. */
 export type Known = {
@@ -9,15 +10,30 @@ export type Known = {
   foreign: boolean;
 };
 
+/** The step in words and the command it comes down to, if one of the operation's does it. */
+type Step = { recommended_action: string; command: Command | null };
 /** What a row of the queue says: the cause and one safe step. */
-export type Advice = { reason: string; recommended_action: string };
+export type Advice = { reason: string } & Step;
 
-const SEND_AGAIN = 'Повторите отправку с тем же ID: во внешней системе этой операции нет';
-const ACCEPTED_AND_LOST =
-  'Не отправляйте её снова: выясните у владельца внешней системы, исполнена ли она';
-const FIND_OWNER =
-  'Повтор не поможет: чужой результат не применяется. Выясните у владельца внешней системы, чья это операция, затем снимите свою с контроля';
-const ASK_STATE = 'Запросите состояние: операция могла быть принята';
+const step = (recommended_action: string, command: Command | null = null): Step => ({
+  recommended_action,
+  command,
+});
+const then = ({ recommended_action, command }: Step, more: string) =>
+  step(`${recommended_action}${more}`, command);
+
+const SEND_AGAIN = step(
+  'Повторите отправку с тем же ID: во внешней системе этой операции нет',
+  'retry',
+);
+const ACCEPTED_AND_LOST = step(
+  'Не отправляйте её снова: выясните у владельца внешней системы, исполнена ли она',
+);
+const FIND_OWNER = step(
+  'Повтор не поможет: чужой результат не применяется. Выясните у владельца внешней системы, чья это операция, затем снимите свою с контроля',
+  'release',
+);
+const ASK_STATE = step('Запросите состояние: операция могла быть принята', 'query-state');
 
 /** `last` is the last attempt to send; it tells why the operation needs help. */
 export function operationAdvice(
@@ -27,31 +43,31 @@ export function operationAdvice(
 ): Advice {
   return {
     reason: reason ?? 'Отправка не удалась',
-    recommended_action: foreign
-      ? FIND_OWNER
-      : notFound && canRetry
-        ? SEND_AGAIN
-        : operationAction(last.outcome),
+    ...(foreign ? FIND_OWNER : notFound && canRetry ? SEND_AGAIN : operationAction(last.outcome)),
   };
 }
 
-function operationAction(outcome: string | null): string {
+function operationAction(outcome: string | null): Step {
   if (outcome === 'transient_error') {
-    return 'Повторите отправку, когда внешняя система снова доступна: второго исполнения не будет';
+    return step(
+      'Повторите отправку, когда внешняя система снова доступна: второго исполнения не будет',
+      'retry',
+    );
   }
   if (outcome === 'permanent_error') {
-    return 'Проверьте адрес и доступ к внешней системе, затем повторите отправку';
+    return step('Проверьте адрес и доступ к внешней системе, затем повторите отправку', 'retry');
   }
   return ASK_STATE;
 }
 
-const ASK_OWNER =
-  'Выясните настоящий исход у владельца внешней системы, затем закройте расхождение';
+const ASK_OWNER = step(
+  'Выясните настоящий исход у владельца внешней системы, затем закройте расхождение',
+);
 
-const DISCREPANCIES: Record<DiscrepancyKind, [reason: string, action: string]> = {
+const DISCREPANCIES: Record<DiscrepancyKind, [reason: string, action: Step]> = {
   missed_update: [
     'Изменение во внешней системе дошло до нас только при сверке',
-    'Проверьте состояние в карточке, затем закройте расхождение',
+    step('Проверьте состояние в карточке, затем закройте расхождение'),
   ],
   missing_externally: [
     'Внешняя система приняла операцию, но больше её не находит',
@@ -59,14 +75,17 @@ const DISCREPANCIES: Record<DiscrepancyKind, [reason: string, action: string]> =
   ],
   unknown_to_us: [
     'Во внешней системе есть операция, которой у нас нет',
-    'Выясните у владельца внешней системы, откуда она, затем закройте расхождение',
+    step('Выясните у владельца внешней системы, откуда она, затем закройте расхождение'),
   ],
   contradiction: ['Сведения внешней системы противоречат нашим', ASK_OWNER],
   content_mismatch: [
     'Содержание задания во внешней системе отличается от нашего',
-    `${FIND_OWNER} или закройте расхождение`,
+    then(FIND_OWNER, ' или закройте расхождение'),
   ],
-  result_overdue: ['Операция принята, но результат не пришёл в срок', 'Запросите состояние'],
+  result_overdue: [
+    'Операция принята, но результат не пришёл в срок',
+    step('Запросите состояние', 'query-state'),
+  ],
 };
 
 export const discrepancyReason = (kind: DiscrepancyKind) => DISCREPANCIES[kind][0];
@@ -76,22 +95,24 @@ export function discrepancyAdvice(
   { notFound, canRetry, foreign }: Known,
 ): Advice {
   const [reason, action] = DISCREPANCIES[kind];
-  if (kind === 'result_overdue' && foreign) return { reason, recommended_action: FIND_OWNER };
-  if (kind !== 'result_overdue' || !notFound) return { reason, recommended_action: action };
-  return { reason, recommended_action: canRetry ? SEND_AGAIN : ACCEPTED_AND_LOST };
+  if (kind === 'result_overdue' && foreign) return { reason, ...FIND_OWNER };
+  if (kind !== 'result_overdue' || !notFound) return { reason, ...action };
+  return { reason, ...(canRetry ? SEND_AGAIN : ACCEPTED_AND_LOST) };
 }
 
 /** `ours`: the message is about an operation that we have. */
 export function messageAdvice(reason: string | null, ours: boolean, known: Known): Advice {
   return {
     reason: reason ?? 'Сообщение внешней системы не удалось применить',
-    recommended_action: messageAction(ours, known),
+    ...messageAction(ours, known),
   };
 }
 
-function messageAction(ours: boolean, { notFound, canRetry, foreign }: Known): string {
+function messageAction(ours: boolean, { notFound, canRetry, foreign }: Known): Step {
   const askable = ours && !foreign;
-  if (askable && notFound && canRetry) return `${SEND_AGAIN}. Затем закройте сообщение`;
-  if (askable && !notFound) return 'Запросите состояние операции, затем закройте сообщение';
-  return 'Выясните у владельца внешней системы, что это за сообщение, затем закройте его';
+  if (askable && notFound && canRetry) return then(SEND_AGAIN, '. Затем закройте сообщение');
+  if (askable && !notFound) {
+    return step('Запросите состояние операции, затем закройте сообщение', 'query-state');
+  }
+  return step('Выясните у владельца внешней системы, что это за сообщение, затем закройте его');
 }

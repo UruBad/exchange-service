@@ -9,10 +9,26 @@ import { usePolling } from '../../usePolling.js';
 import { closeQuestion, discrepancyColumns, discrepancyNow } from './Discrepancies.js';
 import { type Question, ReasonDialog } from './ReasonDialog.js';
 import { ControlSign, DeliverySign, ExecutionSign } from './Signs.js';
-import type { Attempt, Card, Command, Discrepancy, HistoryRecord, Message } from './types.js';
+import type {
+  Attempt,
+  Card,
+  Command,
+  Discrepancy,
+  HistoryRecord,
+  ReceivedMessage,
+} from './types.js';
 import { type Reply, useCommand } from './useCommand.js';
 import { unsuccessful, useTold } from './useTold.js';
-import { ATTEMPT, COMMAND, DELIVERY, HISTORY, MESSAGE, signsOf } from './words.js';
+import {
+  ATTEMPT,
+  COMMAND,
+  DELIVERY,
+  externalState,
+  failureText,
+  HISTORY,
+  MESSAGE,
+  signsOf,
+} from './words.js';
 
 type Done = { current: Card; outcome?: string };
 /** A question about the operation or about one of its discrepancies. */
@@ -102,7 +118,13 @@ function CardOf({ id }: { id: string }) {
         <Advice card={card} />
         <div className="choices">
           {card.allowed_actions.map((command) => (
-            <button key={command} type="button" disabled={sending} onClick={() => start(command)}>
+            <button
+              key={command}
+              type="button"
+              className={command === card.recommended_command ? 'primary' : undefined}
+              disabled={sending}
+              onClick={() => start(command)}
+            >
               {COMMAND[command]}
             </button>
           ))}
@@ -123,7 +145,7 @@ function CardOf({ id }: { id: string }) {
           <dd>
             <ExecutionSign of={card} />
             <Note>{card.result && `${card.result.summary} (${card.result.reference})`}</Note>
-            <Note>{card.error && `${card.error.message} (${card.error.code})`}</Note>
+            <Note>{card.error && failureText(card.error)}</Note>
             <Note>{card.confirmed_at && `Подтверждено ${formatMoment(card.confirmed_at)}`}</Note>
           </dd>
           <dt>Контроль</dt>
@@ -198,7 +220,7 @@ function CardOf({ id }: { id: string }) {
           send={send}
           onClose={() => setAsked(null)}
           onReply={(reply) => {
-            setAsked(null);
+            setAsked((now) => (now === asked ? null : now));
             if (asked.about === 'operation') settle(asked.command, reply);
             else settleDiscrepancy(reply);
           }}
@@ -303,7 +325,7 @@ const ATTEMPTS: Column<Attempt>[] = [
   },
 ];
 
-const MESSAGES: Column<Message>[] = [
+const MESSAGES: Column<ReceivedMessage>[] = [
   { key: 'at', header: 'Получено', width: '22%', render: (e) => formatMoment(e.received_at) },
   {
     key: 'what',
@@ -312,6 +334,10 @@ const MESSAGES: Column<Message>[] = [
     render: (e) => (
       <div>
         {MESSAGE[e.disposition] ?? 'Неизвестно'}
+        <Note>
+          {e.reported &&
+            `Сообщено: ${externalState(e.reported.status)?.toLowerCase()}, версия ${e.reported.version}`}
+        </Note>
         <Note>{e.reason}</Note>
         {e.closed_at ? (
           <Note>{`Закрыто: ${e.closed_by}, ${formatMoment(e.closed_at)}: ${e.close_reason}`}</Note>
@@ -367,12 +393,17 @@ function Technical({ card }: { card: Card }) {
             {e.body}
           </Raw>
         ))}
+        {card.history.map((r) =>
+          r.action === 'state_query_failed' && r.after?.code ? (
+            <Raw key={r.id} name={`Запрос состояния от ${formatMoment(r.at)}`} id={r.after.code} />
+          ) : null,
+        )}
       </dl>
     </details>
   );
 }
 
-function Raw({ name, id, children }: { name: string; id: string; children: string }) {
+function Raw({ name, id, children }: { name: string; id: string; children?: string }) {
   return (
     <>
       <dt>{name}</dt>

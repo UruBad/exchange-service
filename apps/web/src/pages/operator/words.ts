@@ -33,6 +33,10 @@ export const RUN: Record<Run['status'], string> = {
   failed: 'Не удалась',
 };
 
+/** A state as the external system names it: it has no delivery, only "accepted". */
+export const externalState = (state: unknown): string | undefined =>
+  state === 'accepted' ? DELIVERY.accepted : EXECUTION[state as Execution];
+
 /** Only what needs attention is marked; success is the confirmed result and nothing else (INV-3). */
 export const deliveryTone: Partial<Record<Delivery, Tone>> = {
   needs_help: 'warning',
@@ -94,8 +98,12 @@ export const signsOf = (op: Pick<Operation, 'delivery' | 'execution' | 'control'
   `Сейчас: доставка — ${small(DELIVERY[op.delivery])}, исполнение — ${small(EXECUTION[op.execution])}, контроль — ${small(CONTROL[op.control])}.`;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
-const pair = (value: unknown, main: string, extra: string) =>
-  isRecord(value) ? `${value[main]} (${value[extra]})` : null;
+const isFailure = (v: unknown): v is { message: string; code: string } =>
+  isRecord(v) && typeof v.message === 'string' && typeof v.code === 'string';
+
+/** The code is labelled: it is what the owner of the external system will ask for. */
+export const failureText = ({ message, code }: { message: string; code: string }) =>
+  `${message} (код ${code})`;
 
 /** What one side of a discrepancy knows. Fields without a name here are left out. */
 export function sideLines(side: unknown): [label: string, value: string][] {
@@ -105,10 +113,13 @@ export function sideLines(side: unknown): [label: string, value: string][] {
   const lines: [string, unknown][] = [
     ['Доставка', DELIVERY[side.delivery as Delivery]],
     ['Причина', side.delivery_reason],
-    ['Состояние', state === 'accepted' ? DELIVERY.accepted : EXECUTION[state as Execution]],
+    ['Состояние', externalState(state)],
     ['Версия', side.version],
-    ['Результат', pair(side.result, 'summary', 'reference')],
-    ['Причина неуспеха', pair(side.error, 'message', 'code')],
+    [
+      'Результат',
+      isRecord(side.result) ? `${side.result.summary} (${side.result.reference})` : null,
+    ],
+    ['Причина неуспеха', isFailure(side.error) ? failureText(side.error) : null],
     ['Принято', typeof side.accepted_at === 'string' ? formatMoment(side.accepted_at) : null],
     ['Номер задания', side.reference],
     ['Тема', payload.title],

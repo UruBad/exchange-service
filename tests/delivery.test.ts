@@ -10,6 +10,7 @@ import { exchangeOf, type Ids, type Item } from './support/exchange.js';
 import { type Call, type Gateway, type Handler, startGateway } from './support/gateway.js';
 import { latch } from './support/latch.js';
 import { applicationIsBlocked } from './support/locks.js';
+import { technicalWords } from './support/plain.js';
 import { EMULATOR_TOKEN, type Proc, type Stack, startStack } from './support/stack.js';
 
 let stack: Stack;
@@ -217,6 +218,7 @@ describe('временная ошибка', () => {
       row_version: '2',
     });
     expect(op.delivery_reason).toMatch(/[а-я]/);
+    expect(technicalWords(op.delivery_reason)).toEqual([]); // the code is in the attempt
     const queued = await queue(id);
     expect(queued).toMatchObject({ attempts_in_cycle: 1, lease_token: null, lease_until: null });
     expect(queued.due_in).toBeGreaterThan(3);
@@ -308,7 +310,7 @@ describe('временная ошибка', () => {
     expect(await queue(id)).toBeUndefined();
     const op = await operation(id);
     expect(op).toMatchObject({ row_version: '3', execution: 'unconfirmed' });
-    expect(op.delivery_reason).toContain('503');
+    expect(op.delivery_reason).toContain('временно недоступна');
     expect(op.delivery_reason).toContain('3');
     expect((await view(task)).status.code).toBe('needs_help');
     expect((await history(id)).map((h) => [h.before.delivery, h.after.delivery])).toEqual([
@@ -336,7 +338,7 @@ test('лимит уменьшили, пока операция ждёт повт
   const op = await operation(id);
   expect(op.delivery).toBe('needs_help');
   expect(op.delivery_reason).toBe(
-    'Автоматические попытки кончились (1). Внешняя система временно недоступна (503)',
+    'Автоматические попытки кончились (1). Внешняя система временно недоступна',
   );
   expect(await attempts(id)).toMatchObject([{ outcome: 'transient_error' }]);
 });
@@ -349,6 +351,7 @@ describe('отказ без повтора', () => {
     const op = await operation(id);
     expect(op).toMatchObject({ delivery, execution: 'unconfirmed', row_version: '2' });
     expect(op.delivery_reason).toMatch(/[а-я]/);
+    for (const { reason } of await history(id)) expect(technicalWords(reason)).toEqual([]);
     const opened = { action: 'discrepancy_opened', after: { kind: 'content_mismatch' } };
     expect(await history(id)).toMatchObject([
       ...(code === '409' ? [opened] : []),
@@ -388,7 +391,7 @@ describe('отказ без повтора', () => {
   test('неверный токен: 401 настоящего эмулятора', async () => {
     const { task, operation: id } = await create();
     await deliver({ token: 'wrong' });
-    expect(await refusedAs(id, 'needs_help', 'permanent_error', '401')).toContain('401');
+    expect(await refusedAs(id, 'needs_help', 'permanent_error', '401')).toContain('не приняла');
     expect(await received(task)).toEqual([]);
   });
 

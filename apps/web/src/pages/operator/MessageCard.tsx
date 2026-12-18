@@ -49,7 +49,7 @@ function MessageOf({ id }: { id: string }) {
   if (!message) return <FirstLoad error={error} reload={reload} />;
 
   const settle = (reply: Reply<{ current: Message }, Message>) => {
-    setQuestion(null);
+    setQuestion((now) => (now === question ? null : now));
     if (reply.kind === 'gone' || reply.kind === 'invalid') return;
     void reload();
     if (reply.kind !== 'done') return tell(unsuccessful(reply, messageNow));

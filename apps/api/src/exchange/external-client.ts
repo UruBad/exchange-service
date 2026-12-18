@@ -8,7 +8,10 @@ export type OutgoingOperation = {
   payload: { title: string; object_code: string; instructions: string };
 };
 
-/** `detail` is for the operator, `message` is the external system's own explanation. */
+/**
+ * `detail` is for the operator: words only, and no codes. Those are kept apart, in `trace` or
+ * `code`. `message` is the external system's own explanation.
+ */
 export type SendOutcome =
   | { kind: 'fact'; fact: Fact }
   | { kind: 'transient' | 'malformed' | 'id_conflict' | 'refused'; detail: string }
@@ -17,7 +20,7 @@ export type SendOutcome =
 /** What a question about the state of an operation brings; `detail` is for the operator. */
 export type StateOutcome =
   | { kind: 'state'; state: ExternalState }
-  | { kind: 'not_found' | 'unavailable' | 'malformed'; detail: string };
+  | { kind: 'not_found' | 'unavailable' | 'malformed'; detail: string; code: string };
 
 /** One page of all operations of the other side; `detail` is for the operator. */
 export type PageOutcome =
@@ -28,7 +31,7 @@ export type PageOutcome =
       unreadable: number;
       nextCursor: string | null;
     }
-  | { kind: 'transient' | 'malformed' | 'refused'; detail: string };
+  | { kind: 'transient' | 'malformed' | 'refused'; detail: string; code: string };
 
 /** What the attempt keeps of the exchange: HTTP status or network error, and the answer's start. */
 export type Trace = { code: string; excerpt: string | null };
@@ -82,23 +85,20 @@ export class ExternalClient {
     try {
       answer = await this.exchange('GET', `/operations/${operationId}`);
     } catch (err) {
-      return { kind: 'unavailable', detail: this.noAnswer(err).detail };
+      return { kind: 'unavailable', ...this.noAnswer(err) };
     }
     const { status, body, echoesToken } = answer;
-    if (echoesToken) {
-      const detail = `В ответе внешней системы наш токен доступа (${status}), ответ не использован`;
-      return { kind: 'malformed', detail };
-    }
+    const code = String(status);
+    if (echoesToken) return { kind: 'malformed', detail: ECHOED_SECRET, code };
     if (status === 404) {
-      const detail = 'Внешняя система не нашла операцию с этим ID';
-      return { kind: 'not_found', detail };
+      return { kind: 'not_found', detail: 'Внешняя система не нашла операцию с этим ID', code };
     }
     if (status < 200 || status >= 300) {
-      return { kind: 'unavailable', detail: `Внешняя система не сообщила состояние (${status})` };
+      return { kind: 'unavailable', detail: 'Внешняя система не сообщила состояние', code };
     }
     const state = parseState(body);
     if (state?.fact.operationId === operationId) return { kind: 'state', state };
-    return { kind: 'malformed', detail: `Ответ внешней системы не разобрать (${status})` };
+    return { kind: 'malformed', detail: UNREADABLE, code };
   }
 
   /** Never throws either, not even when `signal` stops it: the caller knows that it did. */
@@ -111,17 +111,16 @@ export class ExternalClient {
         maxBytes: MAX_PAGE_BYTES,
       });
     } catch (err) {
-      return { kind: 'transient', detail: this.noAnswer(err).detail };
+      return { kind: 'transient', ...this.noAnswer(err) };
     }
     const { status, body, echoesToken } = answer;
-    if (isTemporary(status)) {
-      return { kind: 'transient', detail: `Внешняя система временно недоступна (${status})` };
-    }
+    const code = String(status);
+    if (isTemporary(status)) return { kind: 'transient', detail: UNAVAILABLE, code };
     if (status < 200 || status >= 300) {
-      return { kind: 'refused', detail: `Внешняя система не отдала список операций (${status})` };
+      return { kind: 'refused', detail: 'Внешняя система не отдала список операций', code };
     }
     const page = echoesToken ? null : parsePage(body);
-    return page ?? { kind: 'malformed', detail: `Страницу операций не разобрать (${status})` };
+    return page ?? { kind: 'malformed', detail: 'Страницу операций не разобрать', code };
   }
 
   private noAnswer(err: unknown): { code: string; detail: string } {
@@ -129,38 +128,32 @@ export class ExternalClient {
     const detail =
       code === 'TIMEOUT'
         ? `Внешняя система не ответила за ${this.cfg.timeoutMs / 1000} с`
-        : `Нет связи с внешней системой (${code})`;
+        : 'Нет связи с внешней системой';
     return { code, detail };
   }
 
   private classify(op: OutgoingOperation, { status, body, echoesToken }: Answer): SendOutcome {
-    if (isTemporary(status)) {
-      return { kind: 'transient', detail: `Внешняя система временно недоступна (${status})` };
-    }
-    if (echoesToken) {
-      // nothing from it may be stored as a fact or shown as a reason
-      const detail = `В ответе внешней системы наш токен доступа (${status}), ответ не использован. Операция могла быть принята: запросите её состояние`;
-      return { kind: 'malformed', detail };
-    }
+    if (isTemporary(status)) return { kind: 'transient', detail: UNAVAILABLE };
+    // nothing from it may be stored as a fact or shown as a reason
+    if (echoesToken) return { kind: 'malformed', detail: `${ECHOED_SECRET}. ${ASK_STATE}` };
     if (status >= 200 && status < 300) {
       const fact = parseFact(body);
       if (fact?.operationId === op.operationId) return { kind: 'fact', fact };
-      const detail = `Ответ внешней системы не разобрать (${status}). Операция могла быть принята: запросите её состояние`;
-      return { kind: 'malformed', detail };
+      return { kind: 'malformed', detail: `${UNREADABLE}. ${ASK_STATE}` };
     }
     if (status === 422) {
       if (isObject(body) && isText(body.code) && isText(body.message)) {
         const { code, message } = body;
         return { kind: 'rejected', code: this.storable(code), message: this.storable(message) };
       }
-      const detail = `Внешняя система отклонила операцию, но причину не разобрать (${status})`;
+      const detail = 'Внешняя система отклонила операцию, но причину не разобрать';
       return { kind: 'malformed', detail };
     }
     if (status === 409) {
-      const detail = `Внешняя система уже знает операцию с этим ID, но с другим содержанием (${status})`;
+      const detail = 'Внешняя система уже знает операцию с этим ID, но с другим содержанием';
       return { kind: 'id_conflict', detail };
     }
-    const detail = `Внешняя система не приняла запрос (${status}): проверьте адрес и доступ`;
+    const detail = 'Внешняя система не приняла запрос: проверьте адрес и доступ';
     return { kind: 'refused', detail };
   }
 
@@ -208,6 +201,12 @@ export class ExternalClient {
     return Buffer.from(start).toString(); // replaces a surrogate pair cut in half
   }
 }
+
+const UNAVAILABLE = 'Внешняя система временно недоступна';
+const UNREADABLE = 'Ответ внешней системы не разобрать';
+const ECHOED_SECRET =
+  'В ответе внешней системы оказались секретные данные нашего сервиса, ответ не использован';
+const ASK_STATE = 'Операция могла быть принята: запросите её состояние';
 
 const isTemporary = (status: number) => status === 408 || status === 429 || status >= 500;
 

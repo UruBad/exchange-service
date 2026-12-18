@@ -107,7 +107,10 @@ async function readExport(
   let cursor: string | null = null;
   for (;;) {
     const page: PageOutcome = await readPage(deps, cursor);
-    if (page.kind !== 'page') return `Выгрузка оборвалась. ${page.detail}`;
+    if (page.kind !== 'page') {
+      log('error', 'export broken', { kind: page.kind, code: page.code });
+      return `Выгрузка оборвалась. ${page.detail}`;
+    }
     for (const state of page.states) await onState(state);
     unreadable += page.unreadable;
     const next: string | null = page.nextCursor;

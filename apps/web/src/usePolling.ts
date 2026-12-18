@@ -7,6 +7,7 @@ export type Loaded<T> = { data: T | null; error: ApiError | null; at: Date | nul
 type State<T> = Loaded<T> & { load: Step<T> | null };
 type Step<T> = (signal: AbortSignal, previous: T | null) => Promise<T>;
 
+const idle = async () => {};
 const NOTHING = { data: null, error: null, at: null };
 
 /**
@@ -15,14 +16,14 @@ const NOTHING = { data: null, error: null, at: null };
  */
 export function usePolling<T>(load: Step<T>, { once = false } = {}) {
   const [state, setState] = useState<State<T>>({ ...NOTHING, load });
-  const runRef = useRef<(step: Step<T>) => Promise<void>>(async () => {});
+  const runRef = useRef<(step?: Step<T>) => Promise<void>>(idle);
 
   useEffect(() => {
     let data: T | null = null;
     let running: AbortController | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const run = async (step: Step<T>) => {
+    const run = async (step = load) => {
       clearTimeout(timer);
       running?.abort();
       const mine = new AbortController();
@@ -39,18 +40,20 @@ export function usePolling<T>(load: Step<T>, { once = false } = {}) {
       }
       running = null;
       if (!once && document.visibilityState === 'visible') {
-        timer = setTimeout(() => run(load), REFRESH_MS);
+        timer = setTimeout(run, REFRESH_MS);
       }
     };
     const onVisibility = () => {
       clearTimeout(timer);
-      if (document.visibilityState === 'visible' && !running && !once) void run(load);
+      if (document.visibilityState === 'visible' && !running && !once) void run();
     };
 
     runRef.current = run;
-    void run(load);
+    void run();
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      // an answer that comes after the screen has gone must not start the refreshing again
+      runRef.current = idle;
       document.removeEventListener('visibilitychange', onVisibility);
       clearTimeout(timer);
       running?.abort();
@@ -64,7 +67,7 @@ export function usePolling<T>(load: Step<T>, { once = false } = {}) {
     data,
     error,
     at,
-    reload: () => runRef.current(load),
+    reload: useCallback(() => runRef.current(), []),
     /** Another step over the same data, for example the next page. It replaces a refresh on the way. */
     update: useCallback((step: Step<T>) => runRef.current(step), []),
   };

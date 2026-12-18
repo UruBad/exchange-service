@@ -160,7 +160,7 @@ function DiscrepancyList({ tell }: { tell: Tell }) {
   const [question, setQuestion] = useState<Question | null>(null);
 
   const settle = (reply: Reply<{ current: Discrepancy }, Discrepancy>) => {
-    setQuestion(null);
+    setQuestion((now) => (now === question ? null : now));
     if (reply.kind === 'gone' || reply.kind === 'invalid') return;
     void pages.reload();
     if (reply.kind !== 'done') return tell(unsuccessful(reply, discrepancyNow));

@@ -5,26 +5,24 @@ import { PagesView } from '../../components/Pages.js';
 import { PageTitle } from '../../components/PageTitle.js';
 import { formatAge, formatMoment } from '../../format.js';
 import { usePages } from '../../usePages.js';
-import type { QueueItem } from './types.js';
+import type { Operation, QueueItem } from './types.js';
 import { useCommand } from './useCommand.js';
 import { unsuccessful, useTold } from './useTold.js';
+import { signsOf } from './words.js';
 
 const LISTING = { time: (i: QueueItem) => i.since, oldestFirst: true };
 const MAX_BATCH = 100;
 
 type Result =
   | { id: string; ok: true }
-  | {
+  | ({
       id: string;
       ok: false;
       code: string;
       message: string;
-      row_version?: number;
       changed_at?: string;
-    };
-
-/** The version of such a row is the one of the operation itself. */
-const canRetry = (i: QueueItem) => i.type === 'operation' && i.allowed_actions.includes('retry');
+      /** All or none: the fresh state, if the server has read it. */
+    } & Partial<Pick<Operation, 'delivery' | 'execution' | 'control' | 'row_version'>>);
 
 export function Queue() {
   const pages = usePages('/api/operator/queue', '', LISTING);
@@ -34,7 +32,7 @@ export function Queue() {
   const [chosen, setChosen] = useState<ReadonlyMap<string, number>>(new Map());
 
   const items = pages.data?.items ?? [];
-  const selectable = items.filter(canRetry);
+  const selectable = items.filter((i) => i.group_retry);
   const selected = selectable.filter((i) => chosen.has(i.id));
   const full = selected.length >= MAX_BATCH;
 
@@ -67,7 +65,8 @@ export function Queue() {
         const next = new Map(before);
         for (const r of results) {
           if (r.ok) next.delete(r.id);
-          else if (r.row_version) next.set(r.id, r.row_version); // told to the operator just now
+          // told to the operator just now; a row unticked meanwhile stays so
+          else if (r.row_version && next.has(r.id)) next.set(r.id, r.row_version);
         }
         return next;
       });
@@ -86,7 +85,7 @@ export function Queue() {
       header: 'Выбрать',
       width: '9%',
       render: (i) =>
-        canRetry(i) ? (
+        i.group_retry ? (
           <input
             type="checkbox"
             aria-label={`Выбрать: ${i.title}`}
@@ -188,8 +187,11 @@ function Results({ results, batch }: { results: Result[]; batch: QueueItem[] }) 
   );
 }
 
-function failure({ code, message, changed_at }: Extract<Result, { ok: false }>): string {
-  if (code === 'STALE') return `${message}, ${formatMoment(changed_at ?? null)}`;
+function failure(result: Extract<Result, { ok: false }>): string {
+  const { code, message, changed_at, delivery, execution, control } = result;
   if (code === 'UNAVAILABLE') return 'ответа нет, отправка могла начаться. Проверьте карточку';
-  return message;
+  const what = changed_at ? `${message}, ${formatMoment(changed_at)}` : message;
+  return delivery && execution && control
+    ? `${what}. ${signsOf({ delivery, execution, control })}`
+    : what;
 }

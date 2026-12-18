@@ -43,6 +43,10 @@ export type QueueItem = {
   title: string | null;
   /** What may be done with the operation; empty if it is not ours. */
   allowed_actions: Command[];
+  /** The one the advice comes down to; null if none of the allowed does it. */
+  recommended_command: Command | null;
+  /** Fit for a group retry: an operation whose advice is to send it again. */
+  group_retry: boolean;
   /** Of the operation, for `seen_discrepancies` of a release; empty if it is not ours. */
   open_discrepancies: string[];
   row_version: number;
@@ -133,7 +137,8 @@ export async function listQueue(
 
 function toItem(row: Row): QueueItem {
   const allowed_actions = row.delivery ? allowedActions({ ...row, delivery: row.delivery }) : [];
-  const { reason, recommended_action } = advice(row, allowed_actions);
+  const { reason, recommended_action, command } = advice(row, allowed_actions);
+  const recommended_command = command && allowed_actions.includes(command) ? command : null;
   return {
     type: row.type,
     id: row.id,
@@ -144,6 +149,8 @@ function toItem(row: Row): QueueItem {
     recommended_action,
     title: row.title,
     allowed_actions,
+    recommended_command,
+    group_retry: row.type === 'operation' && recommended_command === 'retry',
     open_discrepancies: row.open_discrepancies,
     row_version: Number(row.row_version),
   };

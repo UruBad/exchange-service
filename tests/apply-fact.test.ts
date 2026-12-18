@@ -503,7 +503,7 @@ describe('ИНВ-7: история', () => {
     );
     expect(records[1].reason).toContain('версия 2, «выполняется»');
     expect(records[2].reason).toMatch(/версия 4.*У нас версия 3/);
-    expect(records[3].reason).toContain('версия 4, «не выполнено», Нет доступа (E1)');
+    expect(records[3].reason).toContain('версия 4, «не выполнено», Нет доступа (код E1)');
   });
 
   test('время записи: когда изменение сделано, а не когда началась транзакция', async () => {

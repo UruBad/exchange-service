@@ -28,7 +28,7 @@ export type Done = { current: Card };
 export type StateAnswer = Done & { outcome: Disposition | 'not_found' };
 export type BatchResult =
   | { id: string; ok: true; row_version: number }
-  | { id: string; ok: false; code: string; message: string; row_version?: number };
+  | ({ id: string; ok: false; code: string; message: string } & Partial<Fresh>);
 /** `seen_discrepancies` is there for a release only. */
 type RunInput = CommandInput & Partial<Pick<ReleaseInput, 'seen_discrepancies'>>;
 
@@ -248,14 +248,15 @@ export class OperatorActions {
   async retryBatch(userId: string, items: BatchItem[]): Promise<{ results: BatchResult[] }> {
     const results: BatchResult[] = [];
     let stopped = false;
-    for (const { id, row_version } of items) {
+    for (const { id, row_version: shown } of items) {
       if (stopped) {
         results.push({ id, ok: false, ...NOT_RUN });
         continue;
       }
-      const input = { row_version, reason: null };
+      const input = { row_version: shown, reason: null };
       try {
-        results.push({ id, ok: true, ...(await this.change(userId, id, 'retry', input, version)) });
+        const { row_version } = await this.change(userId, id, 'retry', input, freshState);
+        results.push({ id, ok: true, row_version });
       } catch (err) {
         results.push({ id, ok: false, ...failure(id, err) });
         // one connection lost or one row locked for too long looks the same, so ask
@@ -310,6 +311,7 @@ export class OperatorActions {
           operationId: id,
           source: 'state_query',
           reason: answer.detail,
+          after: { code: answer.code },
         });
       }
       return { outcome, current: (await readCard(tx, id)) as Card };
@@ -402,23 +404,24 @@ export class OperatorActions {
 
 const NOT_RUN = { code: 'NOT_RUN', message: 'Не выполнялась: сервис временно недоступен' };
 
-type Version = { row_version: number };
+type Fresh = { row_version: number } & Pick<OperationRow, 'delivery' | 'execution' | 'control'>;
 /** All that a batch shows of an operation. */
-async function version(tx: PoolClient, id: string): Promise<Version> {
-  const { rows } = await tx.query<Version>(
-    'SELECT row_version::int AS row_version FROM operations WHERE id = $1',
+async function freshState(tx: PoolClient, id: string): Promise<Fresh> {
+  const { rows } = await tx.query<Fresh>(
+    `SELECT row_version::int AS row_version, delivery, execution, control
+     FROM operations WHERE id = $1`,
     [id],
   );
-  return rows[0] as Version;
+  return rows[0] as Fresh;
 }
 
 /** What one item of a batch tells about its failure: the same code as the single command. */
-function failure(id: string, err: unknown): { code: string; message: string } & Partial<Version> {
+function failure(id: string, err: unknown): { code: string; message: string } & Partial<Fresh> {
   if (err instanceof HttpException) {
     const { current, ...told } = err.getResponse() as {
       code: string;
       message: string;
-      current?: Version;
+      current?: Fresh;
     };
     return { ...told, ...current };
   }

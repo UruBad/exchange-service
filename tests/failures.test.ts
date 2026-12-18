@@ -152,7 +152,7 @@ describe('повторы приложения', () => {
 
     const op = await operation(id);
     expect(op).toMatchObject({ delivery: 'needs_help', execution: 'unconfirmed' });
-    expect(op.delivery_reason).toMatch(/\(10\).*503/);
+    expect(op.delivery_reason).toMatch(/\(10\).*временно недоступна$/);
     expect((await view(task)).status.code).toBe('needs_help');
     expect(await queue(id)).toBeUndefined();
     expect(await deliver(short)).toBe('idle');
@@ -210,7 +210,7 @@ describe('повторы приложения', () => {
     const events = await inbox(id);
     expect(events.map((e) => e.disposition)).toEqual(['applied', 'quarantined']);
     // it is there at all only because the signature was valid
-    expect(events[1]).toMatchObject({ reason: 'Тело сообщения не является JSON', event_id: null });
+    expect(events[1]).toMatchObject({ reason: 'Текст сообщения не разобрать', event_id: null });
     expect(() => JSON.parse(events[1].body)).toThrow();
     expect((await outgoing(id)).map((e) => e.attempts)).toEqual([1, 1]);
     expect(await attempts(id)).toHaveLength(1);

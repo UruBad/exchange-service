@@ -17,6 +17,7 @@ import { exchangeOf, type Ids } from './support/exchange.js';
 import { type Call, type Gateway, startGateway } from './support/gateway.js';
 import { latch } from './support/latch.js';
 import { applicationIsBlocked } from './support/locks.js';
+import { technicalWords } from './support/plain.js';
 import { CALLBACK_SECRET, EMULATOR_TOKEN, type Stack, startStack } from './support/stack.js';
 
 let stack: Stack;
@@ -78,6 +79,8 @@ type QueueItem = {
   recommended_action: string;
   title: string | null;
   allowed_actions: Command[];
+  recommended_command: Command | null;
+  group_retry: boolean;
   open_discrepancies: string[];
   row_version: number;
 };
@@ -91,6 +94,7 @@ type Card = Fields & {
   actions: Fields[];
   discrepancies: (Fields & { id: string; row_version: number })[];
   problems: QueueItem[];
+  recommended_command: Command | null;
   history: (Fields & { action: string; actor: string; reason: string | null })[];
 };
 
@@ -963,53 +967,66 @@ describe('запросить состояние', () => {
     expect(history.at(-1)?.reason).toMatch(/не наш/i);
   });
 
-  test.each<[string, (call: Call, id: string) => void | Promise<void>, RegExp]>([
-    ['503', (call) => call.answer(503, ''), /503/],
-    ['429', (call) => call.answer(429, ''), /429/],
-    ['401', (call) => call.answer(401, '{}'), /401/],
-    ['302', (call) => call.answer(302, '', { location: '/elsewhere' }), /302/],
-    ['обрыв', (call) => void call.res.destroy(), /Нет связи/],
-    ['нет ответа', () => {}, /не ответила/],
-    ['не JSON', (call) => call.answer(200, '<html>'), /не разобрать/],
+  test.each<[string, (call: Call, id: string) => void | Promise<void>, RegExp, string]>([
+    ['503', (call) => call.answer(503, ''), /не сообщила состояние/, '503'],
+    ['429', (call) => call.answer(429, ''), /не сообщила состояние/, '429'],
+    ['401', (call) => call.answer(401, '{}'), /не сообщила состояние/, '401'],
+    [
+      '302',
+      (call) => call.answer(302, '', { location: '/elsewhere' }),
+      /не сообщила состояние/,
+      '302',
+    ],
+    ['обрыв', (call) => void call.res.destroy(), /Нет связи/, 'UND_ERR_SOCKET'],
+    ['нет ответа', () => {}, /не ответила/, 'TIMEOUT'],
+    ['не JSON', (call) => call.answer(200, '<html>'), /не разобрать/, '200'],
     [
       'о другой операции',
       async (call, id) => call.answer(200, await stateOf(id, { operation_id: randomUUID() })),
       /не разобрать/,
+      '200',
     ],
     [
       'успех без результата',
       async (call, id) => call.answer(200, await stateOf(id, { status: 'succeeded' })),
       /не разобрать/,
+      '200',
     ],
     [
       'наш токен',
       async (call, id) => call.answer(200, await stateOf(id, { x: EMULATOR_TOKEN })),
-      /токен/,
+      /секретн/,
+      '200',
     ],
-  ])('%s: 502, состояние прежнее, причина в истории', async (_name, answer, reason) => {
-    const { operation: id } = await create();
-    gateway.handle((call) => call.answer(503, ''));
-    await deliver();
-    const state = async () => {
-      const { due_in: _due, ...row } = await queue(id);
-      return [await operation(id), row];
-    };
-    const before = await state();
-    gateway.handle((call) => answer(call, id));
-    const reply = await queryState(id);
-    expect(code(reply)).toEqual([502, 'STATE_UNAVAILABLE']);
-    expect(body(reply).message).toMatch(reason);
-    expect(body(reply).current).toEqual(await card(id));
-    expect(await state()).toEqual(before);
-    const { actions, history } = await records(id);
-    expect(actions).toMatchObject([{ command: 'query-state', name: OLGA }]);
-    expect(history.slice(-2)).toMatchObject([
-      { action: 'state_requested' },
-      { action: 'state_query_failed', name: OLGA, source: 'state_query' },
-    ]);
-    expect(history.at(-1)?.reason).toMatch(reason);
-    expect(JSON.stringify(history)).not.toContain(EMULATOR_TOKEN);
-  });
+  ])(
+    '%s: 502, состояние прежнее, причина словами в истории, код отдельно',
+    async (_name, answer, reason, code_) => {
+      const { operation: id } = await create();
+      gateway.handle((call) => call.answer(503, ''));
+      await deliver();
+      const state = async () => {
+        const { due_in: _due, ...row } = await queue(id);
+        return [await operation(id), row];
+      };
+      const before = await state();
+      gateway.handle((call) => answer(call, id));
+      const reply = await queryState(id);
+      expect(code(reply)).toEqual([502, 'STATE_UNAVAILABLE']);
+      expect(body(reply).message).toMatch(reason);
+      expect(body(reply).current).toEqual(await card(id));
+      expect(await state()).toEqual(before);
+      const { actions, history } = await records(id);
+      expect(actions).toMatchObject([{ command: 'query-state', name: OLGA }]);
+      expect(history.slice(-2)).toMatchObject([
+        { action: 'state_requested' },
+        { action: 'state_query_failed', name: OLGA, source: 'state_query' },
+      ]);
+      expect(history.at(-1)?.reason).toMatch(reason);
+      expect(technicalWords(history.at(-1)?.reason)).toEqual([]);
+      expect(history.at(-1)?.after).toEqual({ code: code_ });
+      expect(JSON.stringify(history)).not.toContain(EMULATOR_TOKEN);
+    },
+  );
 
   test('режим «недоступность» настоящего эмулятора: 502', async () => {
     const { operation: id } = await failed();
@@ -1053,6 +1070,7 @@ describe('запросить состояние', () => {
 
 describe('групповой повтор', () => {
   type Result = { id: string; ok: boolean; code?: string; row_version?: number } & Fields;
+  const FRESH = { delivery: 'needs_help', execution: 'unconfirmed', control: 'active' };
   const batch = (items: unknown) => olga.post('/api/operator/operations/retry-batch', { items });
 
   test('у каждой свой итог; отказ и сбой одной не мешают остальным', async () => {
@@ -1088,6 +1106,8 @@ describe('групповой повтор', () => {
     ]);
     expect(results[0]?.row_version).toBe(2);
     expect(results[1]).toMatchObject({ changed_by: OLEG, message: expect.any(String) });
+    expect(results[1]).toMatchObject({ ...FRESH, control: 'released' });
+    expect(results[2]).toMatchObject({ ...FRESH, delivery: 'accepted' });
     expect(JSON.stringify(results)).not.toContain('broken on purpose');
     for (const id of [good, last]) {
       expect((await operation(id)).delivery).toBe('pending');
@@ -1136,6 +1156,8 @@ describe('групповой повтор', () => {
         changed_by: OLEG,
         changed_at: expect.any(String),
         row_version: 2,
+        ...FRESH,
+        control: 'released',
       },
       {
         id: finished,
@@ -1143,6 +1165,8 @@ describe('групповой повтор', () => {
         code: 'NOT_ALLOWED',
         message: expect.any(String),
         row_version: 1,
+        ...FRESH,
+        delivery: 'accepted',
       },
     ]);
   });
@@ -1379,6 +1403,7 @@ describe('закрыть расхождение или сообщение', () =
         operation_id,
         disposition: 'quarantined',
         reason: 'Состояние операции в сообщении не разобрать',
+        reported: null,
         received_at: stored.received_at.toISOString(),
         body: expect.any(String),
         body_bytes: (stored.raw_body as Buffer).length,
@@ -1468,6 +1493,8 @@ describe('очередь проблем', () => {
       recommended_action: expect.any(String),
       title: 'Осмотр узла',
       allowed_actions: ['retry', 'query-state', 'release'],
+      recommended_command: 'query-state',
+      group_retry: false,
       open_discrepancies: [],
       row_version: 1,
     });
@@ -1588,6 +1615,7 @@ describe('очередь проблем', () => {
       );
       expect(text).not.toMatch(/созда(й|т|в)/i); // never a second task for an unknown outcome
       for (const part of [item?.reason, item?.recommended_action]) {
+        expect(technicalWords(part as string)).toEqual([]);
         expect(part).toMatch(/^[А-Я].*[а-я]/);
         expect(part?.length).toBeLessThan(200);
       }
@@ -1724,6 +1752,65 @@ describe('операции: список и карточка', () => {
         'VALIDATION',
       ]);
     }
+  });
+
+  test('рекомендованное действие и групповой повтор следуют совету', async () => {
+    const marks = async (id: string) =>
+      (await queued(id)).map((i) => [i.type, i.recommended_command, i.group_retry]);
+    // the advice is to send again: the only row that a group may take
+    const { operation: down } = await failed();
+    expect(await marks(down)).toEqual([['operation', 'retry', true]]);
+    expect((await card(down)).recommended_command).toBe('retry');
+
+    // "not found" makes the rows of a message advise it too, and they are not operations
+    await quarantine(down);
+    expect(body(await act(olga, down, 'query-state')).outcome).toBe('not_found');
+    expect(await marks(down)).toEqual([
+      ['operation', 'retry', true],
+      ['inbox', 'retry', false],
+    ]);
+
+    // another order under our id: a retry is allowed and will not help
+    const { operation: foreign } = await failed();
+    await disagree(foreign, 'content_mismatch');
+    expect((await card(foreign)).allowed_actions).toContain('retry');
+    expect(await marks(foreign)).toEqual([
+      ['operation', 'release', false],
+      ['discrepancy', 'release', false],
+    ]);
+    expect((await card(foreign)).recommended_command).toBe('release');
+
+    // first find out what has become of it
+    const { operation: unclear } = await create();
+    gateway.handle((call) => call.answer(200, '{'));
+    await deliver(1);
+    expect(await marks(unclear)).toEqual([['operation', 'query-state', false]]);
+
+    // nothing to press: the owner of the other system knows
+    const finished = await seed({ delivery: 'accepted' });
+    await disagree(finished, 'contradiction');
+    expect(await marks(finished)).toEqual([['discrepancy', null, false]]);
+    expect((await card(finished)).recommended_command).toBeNull();
+    // never one that is not allowed
+    await act(olga, foreign, 'release', 'не наше');
+    const released = await card(foreign);
+    expect(released.recommended_command).toBeNull();
+  });
+
+  test('карточка: что сообщили входящие, где это читается', async () => {
+    const id = await seed(NEEDS_HELP);
+    await callback(id, 1);
+    await callback(id, 2, { status: 'running' });
+    await callback(id, 1);
+    await quarantine(id);
+    await callback(id, 3, { ...SUCCEEDED, note: 'я'.repeat(20_000) }); // longer than the excerpt
+    expect((await card(id)).events.map((e) => e.reported)).toEqual([
+      { status: 'accepted', version: 1 },
+      { status: 'running', version: 2 },
+      { status: 'accepted', version: 1 },
+      null,
+      { status: 'succeeded', version: 3 },
+    ]);
   });
 
   test('карточка: её строки очереди и совет, те же, что в очереди; у снятой их нет', async () => {

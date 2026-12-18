@@ -68,7 +68,11 @@ export function useReason(userId: string, slot: string) {
   };
   return [reason, save] as const;
 }
-export const forgetReason = (slot: string) => sessionStorage.removeItem(reasonName(slot));
+/** Removes the reason that was sent, but not one that has been typed since, here or by another user. */
+export function forgetReason(userId: string, slot: string, sent: string) {
+  const name = reasonName(slot);
+  if (readOwn(name, userId)?.reason === sent) sessionStorage.removeItem(name);
+}
 
 /**
  * Fields and idempotency key of one form. They outlive a reload, a failed request and a new login

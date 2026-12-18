@@ -1,9 +1,9 @@
 import type { Pool, PoolClient } from 'pg';
 import { withTx } from '../db/tx.js';
 import type { DiscrepancyKind } from '../exchange/discrepancies.js';
-import type { Failure, Result } from '../exchange/fact.js';
+import { type Failure, parseFact, type Result } from '../exchange/fact.js';
 import type { Control, Delivery, Execution } from '../exchange/lock.js';
-import { MAX_BODY_BYTES } from '../exchange/wire.js';
+import { MAX_BODY_BYTES, parseJson } from '../exchange/wire.js';
 import { cursorTime, toPage } from '../tasks/input.js';
 import { discrepancyReason } from './advice.js';
 import { allowedActions } from './allowed.js';
@@ -117,9 +117,12 @@ export async function readCard(tx: PoolClient, id: string) {
      WHERE l.operation_id = $1 ORDER BY l.id`,
     [id],
   );
+  const problems = await readProblems(tx, 'o.id = $1', id);
   return {
     ...toSummary(rows[0]),
-    problems: await readProblems(tx, 'o.id = $1', id),
+    problems,
+    /** Of the oldest problem that has one. */
+    recommended_command: problems.find((p) => p.recommended_command)?.recommended_command ?? null,
     attempts: attempts.rows,
     events: await readMessages(tx, 'e.operation_id = $1::text', id),
     actions: actions.rows,
@@ -217,7 +220,7 @@ export async function readMessages(
     disposition: string;
     reason: string | null;
     received_at: Date;
-    body: Buffer;
+    raw: Buffer;
     body_bytes: number;
     closed_at: Date | null;
     closed_by: string | null;
@@ -225,11 +228,19 @@ export async function readMessages(
     row_version: number;
   }>(
     `SELECT e.id, e.event_id, e.operation_id, e.disposition, e.reason, e.received_at,
-            substring(e.raw_body FOR $2) AS body, length(e.raw_body) AS body_bytes, e.closed_at, u.name AS closed_by,
+            e.raw_body AS raw, length(e.raw_body) AS body_bytes, e.closed_at, u.name AS closed_by,
             e.close_reason, e.row_version::int AS row_version
      FROM inbox_events e LEFT JOIN users u ON u.id = e.closed_by
      WHERE ${where} ORDER BY e.received_at, e.id`,
-    [id, bodyBytes],
+    [id],
   );
-  return rows.map((row) => ({ ...row, body: row.body.toString('utf8') }));
+  return rows.map(({ raw, ...row }) => {
+    const fact = parseFact(parseJson(raw));
+    return {
+      ...row,
+      /** What it says about the operation, if that can be read. */
+      reported: fact && { status: fact.status, version: fact.version },
+      body: raw.subarray(0, bodyBytes).toString('utf8'),
+    };
+  });
 }

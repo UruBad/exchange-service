@@ -70,12 +70,12 @@ async function decide(
   body: unknown,
   eventId: string | null,
 ): Promise<Disposition | Quarantine> {
-  if (body === undefined) return { reason: 'Тело сообщения не является JSON' };
-  if (!eventId) return { reason: 'В сообщении нет пригодного event_id' };
+  if (body === undefined) return { reason: 'Текст сообщения не разобрать' };
+  if (!eventId) return { reason: 'У сообщения нет пригодного номера' };
   const fact = parseFact(body);
   if (!fact) return { reason: 'Состояние операции в сообщении не разобрать' };
   const op = await lockOperation(tx, fact.operationId);
-  if (!op) return { reason: 'Операция с таким operation_id нам неизвестна' };
+  if (!op) return { reason: 'Сообщение об операции, которой у нас нет' };
 
   const { rows } = await tx.query<{ raw_body: Buffer }>(
     `SELECT raw_body FROM inbox_events WHERE event_id = $1 AND disposition = 'applied'`,
@@ -85,7 +85,7 @@ async function decide(
     const same = canonical(parseFact(parseJson(rows[0].raw_body))) === canonical(fact);
     return same
       ? 'duplicate'
-      : { reason: 'Сообщение с таким event_id уже применено, но с другим содержанием' };
+      : { reason: 'Сообщение с таким номером уже применено, но с другим содержанием' };
   }
   return applyFact(tx, op, fact, {
     source: 'callback',

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Browser, Locator, Page } from '@playwright/test';
 import { type Client, loginAs } from '../support/client.js';
 import { applicationIsBlocked } from '../support/locks.js';
+import { technicalWords } from '../support/plain.js';
 import type { Stack } from '../support/stack.js';
 import {
   test as base,
@@ -75,6 +76,13 @@ function worldOf(stack: Stack, client: Client) {
       await expect.poll(async () => (await stored(ids.id)).execution).toBe('succeeded');
       return ids;
     },
+    /** No failure mode changes an outcome: the other side changes its mind in its own database. */
+    contradict: (id: string) =>
+      stack.emulatorDb.query(
+        `UPDATE operations SET status = 'failed', version = version + 1, result = NULL,
+                error = '{"code":"E7","message":"акт отозван"}' WHERE operation_id = $1`,
+        [id],
+      ),
     allowed: async (operator: Client, id: string) =>
       ((await operator.get(`/api/operator/operations/${id}`)).body as { allowed_actions: string[] })
         .allowed_actions,
@@ -161,6 +169,37 @@ const postsTo = (page: Page, part: string) => {
   return bodies;
 };
 
+/** Holds one command: the answer to it, or the request itself, until `release`. */
+async function hold(page: Page, part: string, what: 'answer' | 'request' = 'answer') {
+  let release = () => {};
+  const gate = new Promise<void>((ok) => {
+    release = ok;
+  });
+  let held = 0;
+  await page.route(`**/${part}`, async (route) => {
+    const response = what === 'answer' ? await route.fetch() : undefined;
+    held += 1;
+    await gate;
+    await (response ? route.fulfill({ response }) : route.continue());
+  });
+  return { release, held: () => expect.poll(() => held).toBe(1) };
+}
+/** Two refreshes and a bit. */
+const twoRefreshes = (page: Page) => page.waitForTimeout(6500);
+
+/** All that is read without opening anything, apart from the body of a message. */
+const firstView = (page: Page) =>
+  page.locator('main').evaluate((main) => {
+    const texts: string[] = [];
+    const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const at = walker.currentNode.parentElement;
+      const hidden = at?.closest('pre') || (at?.closest('details') && !at.closest('summary'));
+      if (!hidden) texts.push(walker.currentNode.textContent ?? '');
+    }
+    return texts.join('\n');
+  });
+
 test.describe('от очереди до итога', () => {
   test('потеря ответа: запрос состояния приносит результат', async ({ page, olga, world }) => {
     const { task, id } = await world.answerLost('Потерян ответ');
@@ -235,7 +274,7 @@ test.describe('от очереди до итога', () => {
     await expect.poll(async () => (await world.stored(id)).execution).toBe('running');
     await signIn(page, olga, '/operator');
     // half of a JSON names no operation that we could read
-    const row = rowOf(page, 'Тело сообщения не является JSON');
+    const row = rowOf(page, 'Текст сообщения не разобрать');
     await expect(row).toContainText('затем закройте его');
     await row.getByRole('link', { name: 'Прочитать сообщение' }).click();
     await expect(page.locator('pre')).toContainText(id);
@@ -255,7 +294,7 @@ test.describe('от очереди до итога', () => {
     await expect(page.getByRole('region', { name: 'Разобрано' })).toContainText(
       'состояние получено запросом',
     );
-    await gone(page, 'не является JSON');
+    await gone(page, 'Текст сообщения не разобрать');
     const { rows: events } = await stack.appOwnerDb.query(
       `SELECT close_reason FROM inbox_events WHERE disposition = 'quarantined'`,
     );
@@ -266,15 +305,9 @@ test.describe('от очереди до итога', () => {
     page,
     olga,
     world,
-    stack,
   }) => {
     const { id } = await world.succeeded('Спорный итог');
-    // no failure mode changes an outcome, so the other side changes its mind in its own database
-    await stack.emulatorDb.query(
-      `UPDATE operations SET status = 'failed', version = version + 1, result = NULL,
-              error = '{"code":"E7","message":"акт отозван"}' WHERE operation_id = $1`,
-      [id],
-    );
+    await world.contradict(id);
     await signIn(page, olga, '/operator/reconciliation');
     await page.getByRole('button', { name: 'Запустить сверку' }).click();
     await expect(told(page)).toContainText('Запрос на сверку принят');
@@ -286,7 +319,7 @@ test.describe('от очереди до итога', () => {
     const found = page.getByRole('region', { name: 'Расхождения' });
     await expect(found.getByText('акт отозван')).toBeHidden();
     await found.getByText('Сравнить сведения').click();
-    await expect(found).toContainText('акт отозван (E7)');
+    await expect(found).toContainText('акт отозван (код E7)');
     await expect(found).toContainText('Выполнено');
     await found.getByRole('button', { name: 'Закрыть расхождение' }).click();
     await expect(dialog(page)).toContainText('состояние операции не изменится');
@@ -537,6 +570,8 @@ test.describe('два оператора', () => {
       reason: 'мусор из теста связи',
     });
     expect(closing.status).toBe(200);
+    // refreshed behind the dialog, which still speaks of what was shown
+    await expect(page.locator('h2').filter({ hasText: 'Разобрано' })).toHaveCount(1);
     await confirmButton(page, 'Закрыть сообщение').click();
     await expect(told(page)).toContainText(`Запись уже изменил(а) ${OLEG}, `);
     await expect(told(page)).toContainText('мусор из теста связи');
@@ -659,7 +694,7 @@ test.describe('ответа нет или он плохой', () => {
     await world.turnOn('unavailable');
     await press(page, 'Запросить состояние');
     await expect(told(page)).toContainText('Состояние узнать не удалось');
-    await expect(told(page)).toContainText('503');
+    await expect(told(page)).toContainText('Внешняя система не сообщила состояние');
     await expect(told(page)).toContainText('доставка — нужна помощь');
     await world.turnOff();
     await press(page, 'Запросить состояние');
@@ -672,7 +707,327 @@ test.describe('ответа нет или он плохой', () => {
   });
 });
 
+test.describe('ответ пришёл, когда страницу уже оставили', () => {
+  /** Olga sends a release from the card, and leaves while it is on its way. */
+  async function leave(page: Page, world: World, olga: User, what: 'answer' | 'request') {
+    const [{ id }] = (await world.stuck('Оставленная')) as [Ids];
+    await signIn(page, olga, '/operator');
+    await openFromQueue(page, 'Оставленная');
+    const held = await hold(page, 'release', what);
+    await press(page, 'Снять с контроля');
+    await reasonField(page).fill('решение Ольги');
+    await confirmButton(page, 'Снять с контроля').click();
+    await held.held();
+    await page.goBack();
+    await expect(page.getByRole('heading', { name: 'Очередь проблем' })).toBeVisible();
+    return { id, release: held.release };
+  }
+  const asked = (page: Page) => {
+    const seen: { path: string; user: string | undefined }[] = [];
+    page.on('request', (r) => {
+      seen.push({ path: new URL(r.url()).pathname, user: r.headers()['x-expected-user'] });
+    });
+    return seen;
+  };
+
+  test('старая карточка больше не запрашивается', async ({ page, olga, world }) => {
+    const { id, release } = await leave(page, world, olga, 'answer');
+    const seen = asked(page);
+    release();
+    await twoRefreshes(page);
+    expect(seen.filter(({ path }) => path.includes(id))).toEqual([]);
+    expect(seen.filter(({ path }) => path.endsWith('/queue')).length).toBeGreaterThan(0);
+  });
+
+  for (const what of ['answer', 'request'] as const) {
+    test(`вошёл другой оператор, потом отпущен ${what}: его окно и текст на месте`, async ({
+      page,
+      olga,
+      oleg,
+      second,
+      world,
+    }) => {
+      const { id, release } = await leave(page, world, olga, what);
+      if (what === 'answer') await world.act(second, id, 'return');
+      await page.getByRole('button', { name: 'Выйти' }).click();
+      await submitLogin(page, oleg);
+      await expect(page.getByRole('banner')).toContainText(OLEG);
+      await openFromQueue(page, 'Оставленная');
+      await press(page, 'Снять с контроля');
+      await reasonField(page).fill('решение Олега');
+
+      const seen = asked(page);
+      release();
+      await twoRefreshes(page);
+      expect(seen.filter(({ user }) => user === olga.id)).toEqual([]);
+      await expect(dialog(page)).toBeVisible();
+      await expect(reasonField(page)).toHaveValue('решение Олега');
+      await expect(page.getByRole('banner')).toContainText(OLEG);
+      await page.reload();
+      await press(page, 'Снять с контроля');
+      await expect(reasonField(page)).toHaveValue('решение Олега');
+    });
+  }
+});
+
+test('пока запрос в пути, окно не закрыть; ответ закрывает его', async ({ page, olga, world }) => {
+  const [{ id }] = (await world.stuck('В пути')) as [Ids];
+  await signIn(page, olga, cardPath(id));
+  const held = await hold(page, 'release');
+  await press(page, 'Снять с контроля');
+  await reasonField(page).fill('снимаю');
+  await confirmButton(page, 'Снять с контроля').click();
+  await held.held();
+  await expect(confirmButton(page, 'Отмена')).toBeDisabled();
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  await expect(dialog(page)).toBeVisible();
+  held.release();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(told(page)).toContainText('контроль — снято с контроля');
+});
+
+test('двойное нажатие «Запросить состояние»: один запрос', async ({ page, olga, world }) => {
+  const [{ id }] = (await world.stuck('Дважды')) as [Ids];
+  const posts = postsTo(page, '/query-state');
+  await signIn(page, olga, cardPath(id));
+  const { row_version } = await world.stored(id);
+  // both before the page is drawn again, so a disabled button does not help
+  await todo(page)
+    .getByRole('button', { name: 'Запросить состояние' })
+    .evaluate((button: HTMLButtonElement) => {
+      button.click();
+      button.click();
+    });
+  await expect(told(page)).toContainText('не нашла эту операцию');
+  await page.waitForTimeout(500);
+  expect(posts).toHaveLength(1);
+  expect((await world.stored(id)).row_version).toBe(row_version); // the version would not stop it
+});
+
+test('сохранённая причина не появляется у другой операции', async ({ page, olga, world }) => {
+  const [one, other] = (await world.stuck('Одна', 'Другая')) as [Ids, Ids];
+  await signIn(page, olga, cardPath(one.id));
+  await press(page, 'Снять с контроля');
+  await reasonField(page).fill('только про одну');
+  await page.keyboard.press('Escape');
+  await page.goto(cardPath(other.id));
+  await press(page, 'Снять с контроля');
+  await expect(reasonField(page)).toHaveValue('');
+  await page.goto(cardPath(one.id));
+  await press(page, 'Снять с контроля');
+  await expect(reasonField(page)).toHaveValue('только про одну');
+});
+
+test('расхождение уже закрыл другой: версия из окна, его имя и причина', async ({
+  page,
+  olga,
+  world,
+  second,
+  stack,
+}) => {
+  const { id } = await world.succeeded('Закрываемое');
+  await world.contradict(id);
+  await world.reconcile(second);
+  const [found] = await world.discrepancies(id);
+  for (const path of [cardPath(id), '/operator/reconciliation?state=all']) {
+    await stack.appOwnerDb.query(
+      `UPDATE discrepancies SET status = 'open', closed_at = NULL, closed_by = NULL,
+              closed_by_kind = NULL, close_reason = NULL, row_version = 1`,
+    );
+    if (path === cardPath(id)) await signIn(page, olga, path);
+    else await page.goto(path);
+    await page.getByRole('button', { name: 'Закрыть расхождение' }).click();
+    await reasonField(page).fill('закрываю я');
+    const closing = await second.post(`/api/operator/discrepancies/${found.id}/close`, {
+      row_version: 1,
+      reason: 'акт нашёлся',
+    });
+    expect(closing.status).toBe(200);
+    // refreshed behind the dialog
+    await expect(page.locator('td').filter({ hasText: /: акт нашёлся/ })).toHaveCount(1);
+    await confirmButton(page, 'Закрыть расхождение').click();
+    await expect(told(page)).toContainText(`Запись уже изменил(а) ${OLEG}, `);
+    await expect(told(page)).toContainText('акт нашёлся');
+  }
+});
+
+test('чужое содержание: в группу не берётся, в карточке повтор есть, выделен совет', async ({
+  page,
+  olga,
+  world,
+  second,
+}) => {
+  const [foreign, plain, asked] = (await world.stuck('Чужое', 'Обычная', 'С сообщением')) as [
+    Ids,
+    Ids,
+    Ids,
+  ];
+  await world.withholdEvents();
+  await world.postForeign(foreign.id, 'другое поручение', 'Другая работа');
+  await world.executed(foreign.id);
+  await world.reconcile(second);
+  await world.callback(`{"event_id":"e-9","operation_id":"${asked.id}","version":"семь"}`, 202);
+  await world.act(second, asked.id, 'query-state'); // "not found": the message advises a retry too
+
+  await signIn(page, olga, '/operator');
+  await expect(rowOf(page, 'Чужое').first()).toContainText('Повтор не поможет');
+  await expect(rowOf(page, 'Чужое').getByRole('checkbox')).toHaveCount(0);
+  const message = rowOf(page, 'С сообщением').filter({ hasText: 'Прочитать сообщение' });
+  await expect(message).toContainText('Повторите отправку');
+  await expect(message.getByRole('checkbox')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Выбрать все показанные' }).click();
+  await expect(page.getByText('Выбрано: 2')).toBeVisible();
+
+  const { id: settled } = await world.succeeded('Решённая');
+  await world.contradict(settled);
+  await world.reconcile(second);
+  for (const [id, names] of [
+    [foreign.id, ['Снять с контроля']],
+    [plain.id, ['Повторить отправку']],
+    [settled, []],
+  ] as const) {
+    await page.goto(cardPath(id));
+    await expect(todo(page).getByRole('button')).not.toHaveCount(0);
+    await expect(todo(page).locator('button.primary')).toHaveText([...names]);
+  }
+  await page.goto(cardPath(foreign.id));
+  await expect(todo(page).getByRole('button', { name: 'Повторить отправку' })).toBeVisible();
+});
+
+test('карточка: что именно сообщила внешняя система', async ({ page, olga, world }) => {
+  const { id } = await world.succeeded('Что сообщили');
+  await world.callback(`{"event_id":"e-8","operation_id":"${id}","version":"семь"}`, 202);
+  await signIn(page, olga, cardPath(id));
+  const messages = page.getByRole('region', { name: 'Входящие сообщения' });
+  await expect(messages.locator('tbody tr')).toHaveCount(3);
+  await expect(messages).toContainText('Сообщено: выполняется, версия 2');
+  await expect(messages).toContainText('Сообщено: выполнено, версия 3');
+  await expect(messages.locator('tbody tr').last()).not.toContainText('Сообщено');
+});
+
+test('после всех сбоев на первом виде нет технических слов', async ({
+  page,
+  olga,
+  world,
+  second,
+  stack,
+}) => {
+  const ids: string[] = [];
+  const [down] = (await world.stuck('Была недоступна')) as [Ids];
+  ids.push(down.id, (await world.answerLost('Без связи')).id);
+  await world.turnOn('malformed_response', 1);
+  await world.withholdEvents();
+  const unclear = await world.create('Неясный ответ');
+  await world.needsHelp(unclear.id);
+  await world.executed(unclear.id); // has used up both modes for its events
+  const settled = await world.succeeded('Спор об итоге');
+  const failed = await world.create('Не вышло', { object_code: 'OBJ-1099' });
+  const rejected = await world.create('Отклонили', { object_code: 'OBJ-0000' });
+  await expect.poll(async () => (await world.stored(failed.id)).execution).toBe('failed');
+  await expect.poll(async () => (await world.stored(rejected.id)).delivery).toBe('rejected');
+  // the send itself finds another order under the id
+  await world.turnOn('unavailable');
+  const taken = await world.create('Занятый номер');
+  await world.needsHelp(taken.id);
+  await world.turnOff();
+  await world.withholdEvents(); // they would come before our retry
+  await world.postForeign(taken.id, 'другое поручение', 'Другая работа');
+  await world.executed(taken.id);
+  await world.act(second, taken.id, 'retry');
+  await world.needsHelp(taken.id);
+  await world.turnOn('drop_event', 1);
+  const lost = await world.create('Итог пропал');
+  await expect.poll(async () => (await world.stored(lost.id)).execution).toBe('running');
+  ids.push(unclear.id, settled.id, failed.id, rejected.id, taken.id, lost.id);
+
+  const event = (over: object) =>
+    JSON.stringify({ event_id: 'e-1', operation_id: settled.id, version: 2, ...over });
+  await world.callback('{"event_id":"битое', 202);
+  await world.callback(event({ event_id: 7, status: 'running' }), 202);
+  await world.callback(event({ status: 'непонятно' }), 202);
+  await world.callback(event({ operation_id: randomUUID(), status: 'running' }), 202);
+  await world.callback(event({ status: 'running' }), 200);
+  const { rows: applied } = await stack.appOwnerDb.query(
+    `SELECT event_id FROM inbox_events WHERE disposition = 'applied' AND operation_id = $1`,
+    [settled.id],
+  );
+  await world.callback(
+    event({ event_id: applied[0].event_id, version: 9, status: 'running' }),
+    202,
+  );
+
+  await world.contradict(settled.id);
+  await world.postForeign('EXT-77', 'чужой заказ', 'Чужая работа');
+  await new Promise((ok) => setTimeout(ok, 1600)); // RESULT_OVERDUE_MS
+  await world.reconcile(second);
+  await world.turnOn('unavailable');
+  await world.reconcile(second);
+  await world.act(second, down.id, 'release');
+  await world.act(second, down.id, 'return');
+
+  const plain = async (where: string) =>
+    expect(technicalWords(await firstView(page)), where).toEqual([]);
+  await signIn(page, olga, '/operator');
+  expect(await rows(page).count()).toBeGreaterThan(10);
+  await plain('queue');
+  for (const path of ['/operator/operations', '/operator/reconciliation?state=all']) {
+    await page.goto(path);
+    await expect(rows(page).nth(3)).toBeVisible();
+    await plain(path);
+  }
+  await expect(rowOf(page, 'Не удалась')).toContainText('временно недоступна');
+  for (const id of ids) {
+    await page.goto(cardPath(id));
+    await press(page, 'Запросить состояние');
+    await expect(told(page)).toContainText('Состояние узнать не удалось');
+    await plain((await world.stored(id)).delivery_reason ?? id);
+  }
+  await page.goto(cardPath(failed.id));
+  await expect(sign(page, 'Исполнение')).toContainText('(код OBJECT_BLOCKED)');
+  await page.goto(cardPath(down.id));
+  // the codes are there for those who look for them
+  await page.getByText('Технические данные').click();
+  await expect(page.locator('.technical')).toContainText(/Запрос состояния от [\d., :]+503/);
+  const { rows: messages } = await stack.appOwnerDb.query(
+    `SELECT id FROM inbox_events WHERE disposition = 'quarantined'`,
+  );
+  expect(messages.length).toBeGreaterThanOrEqual(5);
+  for (const { id } of messages) {
+    await page.goto(`/operator/messages/${id}`);
+    await expect(page.locator('pre')).toBeVisible();
+    await plain(id);
+  }
+});
+
 test.describe('групповой повтор', () => {
+  test('изменена другим: видно свежее состояние; снятая отметка не возвращается', async ({
+    page,
+    olga,
+    world,
+    second,
+  }) => {
+    const [one, two] = (await world.stuck('Раз', 'Два')) as [Ids, Ids];
+    await signIn(page, olga, '/operator');
+    await page.getByRole('button', { name: 'Выбрать все показанные' }).click();
+    for (const { id } of [one, two]) {
+      await world.act(second, id, 'release');
+      await world.act(second, id, 'return');
+    }
+    const held = await hold(page, 'retry-batch');
+    await page.getByRole('button', { name: 'Повторить отправку выбранных' }).click();
+    await held.held();
+    const box = (title: string) => page.getByRole('checkbox', { name: title });
+    await box('Раз').uncheck();
+    held.release();
+    await expect(told(page)).toContainText('Поставлено на отправку: 0 из 2');
+    await expect(told(page).getByRole('listitem').first()).toContainText(
+      /Запись уже изменил\(а\) Олег Второй, .*Сейчас: доставка — нужна помощь, .*контроль — активно/,
+    );
+    await expect(box('Раз')).not.toBeChecked();
+    await expect(box('Два')).toBeChecked();
+  });
+
   test('итог по каждой: принята, изменена другим, не дошла очередь; выбор остаётся', async ({
     page,
     olga,
@@ -687,7 +1042,7 @@ test.describe('групповой повтор', () => {
     await expect(rows(page)).toHaveCount(5);
     const submit = page.getByRole('button', { name: 'Повторить отправку выбранных' });
     await expect(submit).toBeDisabled();
-    await expect(rowOf(page, 'не является JSON').getByRole('checkbox')).toHaveCount(0);
+    await expect(rowOf(page, 'Текст сообщения не разобрать').getByRole('checkbox')).toHaveCount(0);
     await page.getByRole('button', { name: 'Выбрать все показанные' }).click();
     await expect(page.getByText('Выбрано: 4')).toBeVisible();
     const order = await rows(page).getByRole('link').allInnerTexts();

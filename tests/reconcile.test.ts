@@ -13,6 +13,7 @@ import { exchangeOf, type Ids } from './support/exchange.js';
 import { type Call, type Gateway, startGateway } from './support/gateway.js';
 import { latch } from './support/latch.js';
 import { applicationIsBlocked } from './support/locks.js';
+import { technicalWords } from './support/plain.js';
 import { startProxy } from './support/proxy.js';
 import { EMULATOR_TOKEN, type Proc, type Stack, startStack } from './support/stack.js';
 
@@ -450,7 +451,7 @@ describe('выгрузка', () => {
       },
       /указатель/,
     ],
-    ['403', (call) => call.answer(403, '{}'), /403/],
+    ['403', (call) => call.answer(403, '{}'), /не отдала/],
   ])(
     'вторая страница, %s: запуск неудачен, «у них нет» не открыто',
     async (_name, spoil, reason) => {
@@ -470,6 +471,7 @@ describe('выгрузка', () => {
       expect(result).toMatchObject({ status: 'failed', fixed: 0, opened: 500 });
       const [row] = await sql('SELECT status, error FROM reconciliation_runs');
       expect(row).toMatchObject({ status: 'failed', error: expect.stringMatching(reason) });
+      expect(technicalWords(row.error)).toEqual([]);
       expect((await discrepancies()).filter((d) => d[1] !== 'unknown_to_us')).toEqual([]);
 
       gateway.reset();
@@ -572,7 +574,7 @@ test('БД эмулятора перезапущена во время запу�
   }
   expect(await discrepancies()).toEqual([]);
   const [{ error }] = await sql('SELECT error FROM reconciliation_runs');
-  expect(error).toMatch(/Выгрузка оборвалась.*недоступна \(503\)/);
+  expect(error).toMatch(/Выгрузка оборвалась.*недоступна$/);
   await expect.poll(async () => (await run(15_000))?.status, { timeout: 15_000 }).toBe('completed');
   expect((await operation(late)).execution).toBe('succeeded');
   expect((await discrepancies()).map((d) => d.slice(0, 2)).sort()).toEqual(

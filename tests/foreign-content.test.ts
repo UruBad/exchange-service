@@ -254,6 +254,11 @@ test.each<[number, string, string]>([
     const { reason } = (await refused(id)).at(-1);
     expect(reason).toMatch(/раньше для этого ID записано различие в содержании/);
     expect(reason).not.toMatch(/у неё другое/);
+    // otherwise its execution would use up the failure modes of the next test
+    const status = 'SELECT status FROM operations WHERE operation_id = $1';
+    await expect
+      .poll(async () => (await stack.emulatorDb.query(status, [id])).rows[0].status)
+      .toBe('succeeded');
   },
 );
 

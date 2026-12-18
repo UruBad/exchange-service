@@ -20,6 +20,7 @@ export type Question = {
 type Props<T, C> = {
   question: Question;
   send: Send;
+  /** May come when this dialog is gone and another one is open. */
   onReply: (reply: Exclude<Reply<T, C>, { kind: 'invalid' }>) => void;
   onClose: () => void;
 };
@@ -28,7 +29,8 @@ const MAX = 1000;
 
 export function ReasonDialog<T, C>({ question, send, onReply, onClose }: Props<T, C>) {
   const { title, effect, shown, submit, path, body } = question;
-  const [reason, setReason] = useReason(useUser().id, path);
+  const { id: userId } = useUser();
+  const [reason, setReason] = useReason(userId, path);
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -57,7 +59,7 @@ export function ReasonDialog<T, C>({ question, send, onReply, onClose }: Props<T
     setSending(false);
     if (reply === null) return complain('Предыдущее действие ещё выполняется, подождите');
     if (reply.kind === 'invalid') return complain(reply.message);
-    if (reply.kind === 'done') forgetReason(path);
+    if (reply.kind === 'done') forgetReason(userId, path, reason);
     onReply(reply);
   };
   const length = [...reason.normalize('NFC').trim()].length; // as the server counts
@@ -67,8 +69,14 @@ export function ReasonDialog<T, C>({ question, send, onReply, onClose }: Props<T
       ref={dialog}
       aria-labelledby={`${id}-title`}
       aria-describedby={`${id}-effect`}
+      onCancel={(event) => {
+        if (sending) event.preventDefault();
+      }}
       onClose={() => {
-        if (!dialog.current?.open) onClose();
+        if (dialog.current?.open) return;
+        // the browser lets a page refuse Esc only once
+        if (sending) dialog.current?.showModal();
+        else onClose();
       }}
     >
       <form onSubmit={answer} noValidate>
@@ -105,7 +113,7 @@ export function ReasonDialog<T, C>({ question, send, onReply, onClose }: Props<T
           <button type="submit" className="primary" disabled={sending}>
             {sending ? 'Выполняем…' : submit}
           </button>
-          <button type="button" onClick={onClose}>
+          <button type="button" disabled={sending} onClick={onClose}>
             Отмена
           </button>
         </div>

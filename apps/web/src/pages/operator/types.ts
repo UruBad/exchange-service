@@ -13,6 +13,10 @@ export type QueueItem = {
   since: string;
   recommended_action: string;
   allowed_actions: Command[];
+  /** The one the advice comes down to. */
+  recommended_command: Command | null;
+  /** Fit for a group retry. */
+  group_retry: boolean;
   row_version: number;
 };
 
@@ -60,6 +64,10 @@ export type Message = {
   close_reason: string | null;
   row_version: number;
 };
+/** A message in the card of its operation; `reported` is what it says, if that can be read. */
+export type ReceivedMessage = Message & {
+  reported: { status: Execution | 'accepted'; version: number } | null;
+};
 export type QuarantinedMessage = Message & { body_bytes: number; problem: QueueItem | null };
 export type Discrepancy = {
   id: string;
@@ -81,14 +89,15 @@ export type HistoryRecord = {
   at: string;
   action: string;
   reason: string | null;
-  after: { delivery?: Delivery } | null;
+  after: { delivery?: Delivery; code?: string } | null;
   actor: string;
 };
 export type Card = Operation & {
   instructions: string;
   problems: QueueItem[];
+  recommended_command: Command | null;
   attempts: Attempt[];
-  events: Message[];
+  events: ReceivedMessage[];
   discrepancies: Discrepancy[];
   history: HistoryRecord[];
 };

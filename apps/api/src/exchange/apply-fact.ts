@@ -46,7 +46,7 @@ function describe(
   const outcome = result
     ? `, ${result.summary} (${result.reference})`
     : error
-      ? `, ${error.message} (${error.code})`
+      ? `, ${error.message} (код ${error.code})`
       : '';
   return `версия ${version}, «${words}»${outcome}`;
 }

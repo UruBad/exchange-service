@@ -39,7 +39,11 @@ export class ApiError extends Error {
   }
 }
 
-type Handlers = { unauthorized(): void; sessionChanged(): void };
+/** `userId`: whose screen has asked, if any; by now it may be the screen of another user. */
+type Handlers = {
+  unauthorized(userId: string | undefined): void;
+  sessionChanged(userId: string | undefined): void;
+};
 let handlers: Handlers = { unauthorized() {}, sessionChanged() {} };
 export const setSessionHandlers = (next: Handlers) => {
   handlers = next;
@@ -90,8 +94,8 @@ export async function request<T>(
       status,
       data !== null && typeof data === 'object' ? { ...data } : {},
     );
-    if (status === 401 && !anonymous) handlers.unauthorized();
-    if (error.code === 'SESSION_CHANGED') handlers.sessionChanged();
+    if (status === 401 && !anonymous) handlers.unauthorized(userId);
+    if (error.code === 'SESSION_CHANGED') handlers.sessionChanged(userId);
     throw error;
   }
   return { status, data: data as T };

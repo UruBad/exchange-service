@@ -5,6 +5,7 @@ import { isDatabaseUnavailable } from '../apps/api/src/http/error.filter.js';
 import { databaseUnavailable as isEmulatorDatabaseUnavailable } from '../apps/emulator/src/error.filter.js';
 import { type Reply, readReply } from './support/client.js';
 import { applicationIsBlocked } from './support/locks.js';
+import { technicalWords } from './support/plain.js';
 import { CALLBACK_SECRET, type Stack, startStack } from './support/stack.js';
 
 let stack: Stack;
@@ -172,7 +173,7 @@ describe('повторный event_id', () => {
     expect([await operation(id), await operation(other)]).toEqual(before);
     const rows = await inboxBy('event_id', first.event_id);
     expect(rows.map((r) => r.disposition)).toEqual(['applied', 'quarantined', 'quarantined']);
-    expect(rows[1].reason).toContain('event_id');
+    expect(rows[1].reason).toBe('Сообщение с таким номером уже применено, но с другим содержанием');
   });
 
   test('гонка двух операций за один event_id: второй получает карантин, а не 500', async () => {
@@ -283,6 +284,7 @@ describe('карантин', () => {
     expect(rows[0]).toMatchObject({ disposition: 'quarantined', closed_at: null });
     expect(rows[0].raw_body.equals(raw)).toBe(true);
     expect(rows[0].reason).toMatch(/[а-я]/);
+    expect(technicalWords(rows[0].reason)).toEqual([]);
     expect(await operation(known.id)).toEqual(before);
     expect(await history(known.id)).toEqual([]);
   });

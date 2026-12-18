@@ -56,6 +56,10 @@ export function useApi() {
   );
 }
 
+/** An answer to the previous user of this tab says nothing about the screen of the present one. */
+const isLate = (state: State, userId: string | undefined) =>
+  userId !== undefined && state.phase === 'user' && state.user.id !== userId;
+
 const whoAmI = async () => (await request<User>('GET', '/api/me')).data;
 
 export function SessionProvider({ children }: { children: ReactNode }) {
@@ -85,13 +89,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setSessionHandlers({
-      unauthorized: () =>
+      unauthorized: (userId) =>
         setState((s) =>
-          s.phase === 'guest' ? s : { phase: 'guest', why: s.phase === 'user' ? 'expired' : 'new' },
+          s.phase === 'guest' || isLate(s, userId)
+            ? s
+            : { phase: 'guest', why: s.phase === 'user' ? 'expired' : 'new' },
         ),
-      sessionChanged: () => {
+      sessionChanged: (userId) => {
         // the old screen goes at once, even if the next request fails
-        setState({ phase: 'loading' });
+        setState((s) => (isLate(s, userId) ? s : { phase: 'loading' }));
         void reload();
       },
     });

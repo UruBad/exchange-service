@@ -75,6 +75,6 @@ export async function recordIdConflict(
     ours: await ourContent(tx, op),
     theirs: { reference: null, payload: null },
     ...ctx,
-    reason: `${OTHER_CONTENT}: она ответила на отправку 409`,
+    reason: `${OTHER_CONTENT}: она отказалась принять отправку`,
   });
 }
