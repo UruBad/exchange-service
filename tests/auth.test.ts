@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { Controller, Get, Module, Post } from '@nestjs/common';
+import { Controller, ForbiddenException, Get, Inject, Module, Post } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import type { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { authProviders } from '../apps/api/src/auth/auth.module.js';
 import { AllowAnyContentType, Public, Roles } from '../apps/api/src/auth/decorators.js';
@@ -13,6 +14,7 @@ import { type Stack, startStack } from './support/stack.js';
 // the probe app registers the real guards against the real database.
 @Controller('probe')
 class ProbeController {
+  constructor(@Inject(DB_POOL) private readonly pool: Pool) {}
   @Get('undecorated') getUndecorated() {
     return { reached: true };
   }
@@ -24,6 +26,12 @@ class ProbeController {
   }
   @Roles('operator') @Get('operator') operatorOnly() {
     return { reached: true };
+  }
+  @Public() @Get('db-error') async dbError() {
+    await this.pool.query('SELECT 1/0');
+  }
+  @Public() @Get('http-error') httpError() {
+    throw new ForbiddenException('custom');
   }
   @Public() @AllowAnyContentType() @Post('raw') raw() {
     return { reached: true };
@@ -229,5 +237,101 @@ describe('Content-Type изменяющих запросов', () => {
       body: 'x',
     });
     expect(other.status).toBe(415);
+  });
+});
+
+describe('некорректный ввод входа', () => {
+  const login = (raw: string, type = 'application/json') =>
+    fetch(`${stack.apiUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': type },
+      body: raw,
+    }).then(readReply);
+  const cases: [string, string][] = [
+    ['нет login', JSON.stringify({ password: 'demo' })],
+    ['нет password', JSON.stringify({ login: 'anna' })],
+    ['login не строка', JSON.stringify({ login: 5, password: 'demo' })],
+    ['password не строка', JSON.stringify({ login: 'anna', password: { a: 1 } })],
+    ['пустой login', JSON.stringify({ login: '', password: 'demo' })],
+    ['пустой password', JSON.stringify({ login: 'anna', password: '' })],
+    ['U+0000 в login', JSON.stringify({ login: 'an\u0000na', password: 'demo' })],
+    ['U+0000 в password', JSON.stringify({ login: 'anna', password: 'de\u0000mo' })],
+    ['login длиннее 128', JSON.stringify({ login: 'a'.repeat(129), password: 'demo' })],
+    ['password длиннее 128', JSON.stringify({ login: 'anna', password: 'p'.repeat(129) })],
+    ['пароль 100 КБ', JSON.stringify({ login: 'anna', password: 'p'.repeat(100_000) })],
+    ['тело null', 'null'],
+    ['тело массив', '[]'],
+    ['невалидный JSON', '{"login":'],
+  ];
+  test.each(cases)('%s: 400 до запроса к БД и scrypt', async (_name, raw) => {
+    const t = performance.now();
+    const res = await login(raw);
+    expect(res.status).toBe(400);
+    expect(res.headers.get('set-cookie')).toBeNull();
+    expect(performance.now() - t).toBeLessThan(5000);
+  });
+  test('граница: 128 символов допустимы и дают 401', async () => {
+    const res = await login(JSON.stringify({ login: 'a'.repeat(128), password: 'p'.repeat(128) }));
+    expect(res.status).toBe(401);
+  });
+});
+
+describe('вход и cookie', () => {
+  test('вход удаляет истёкшие строки сессий', async () => {
+    const { rows } = await stack.appOwnerDb.query(`SELECT id FROM users WHERE login = 'anna'`);
+    await stack.appOwnerDb.query(
+      `INSERT INTO sessions (id, user_id, expires_at) VALUES ('stale-1', $1, now() - interval '1 hour'),
+       ('fresh-1', $1, now() + interval '1 hour')`,
+      [rows[0].id],
+    );
+    await loginAs(stack, 'anna');
+    const left = await stack.appOwnerDb.query(
+      `SELECT id FROM sessions WHERE id IN ('stale-1', 'fresh-1')`,
+    );
+    expect(left.rows.map((r) => r.id)).toEqual(['fresh-1']);
+  });
+
+  test.each([
+    ['пустой sid', 'sid='],
+    ['мусор', 'sid=%%%;;=;'],
+    ['два sid', 'sid=aaa; sid=bbb'],
+    ['длинный sid', `sid=${'x'.repeat(4_000)}`],
+    ['sid с нулевым байтом', 'sid=a%00b'],
+  ])('%s: 401, не 500', async (_n, cookie) => {
+    const res = await fetch(`${stack.apiUrl}/api/me`, { headers: { cookie } });
+    expect(res.status).toBe(401);
+  });
+});
+
+describe('сбой базы данных', () => {
+  test('ошибка БД не про доступность остаётся 500 без текста ошибки; HttpException не меняется', async () => {
+    const res = await fetch(`${probeUrl}/probe/db-error`).then(readReply);
+    expect(res.status).toBe(500);
+    expect(JSON.stringify(res.body)).not.toMatch(/division|zero|1\/0|22012/i);
+    const http = await fetch(`${probeUrl}/probe/http-error`).then(readReply);
+    expect(http.status).toBe(403);
+    expect(JSON.stringify(http.body)).toContain('custom');
+  });
+
+  test('при остановленной БД /api/me и вход дают 503, после возврата та же cookie работает', async () => {
+    const anna = await loginAs(stack, 'anna');
+    try {
+      await stack.stopDb('app');
+      const me = await anna.get('/api/me');
+      expect(me.status).toBe(503);
+      expect(me.body).toMatchObject({ code: 'UNAVAILABLE' });
+      const lg = await post('/api/auth/login', { login: 'anna', password: 'demo' });
+      expect(lg.status).toBe(503);
+      expect(lg.body).toMatchObject({ code: 'UNAVAILABLE' });
+      expect(lg.headers.get('set-cookie')).toBeNull();
+    } finally {
+      await stack.startDb('app');
+    }
+    let status = 0;
+    for (let i = 0; i < 50 && status !== 200; i++) {
+      status = (await anna.get('/api/me')).status;
+      if (status !== 200) await new Promise((r) => setTimeout(r, 300));
+    }
+    expect(status).toBe(200);
   });
 });

@@ -24,6 +24,7 @@ export class AuthService {
     const user = rows[0];
     const ok = await verifyPassword(password, user?.password_hash ?? (await dummyHash()));
     if (!user || !ok) throw new UnauthorizedException('Неверный логин или пароль');
+    await this.pool.query('DELETE FROM sessions WHERE expires_at <= now()');
     const token = randomBytes(32).toString('base64url');
     await this.pool.query(
       `INSERT INTO sessions (id, user_id, expires_at) VALUES ($1, $2, now() + make_interval(hours => $3))`,
