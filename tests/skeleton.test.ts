@@ -61,7 +61,9 @@ describe('skeleton', () => {
       await stack.stopDb('app');
       await stack.stopDb('emulator');
       expect(await waitFor(async () => (await status(stack.apiUrl)) === 503)).toBe(true);
-      expect(await status(stack.workerUrl as string)).toBe(503);
+      expect(await waitFor(async () => (await status(stack.workerUrl as string)) === 503)).toBe(
+        true,
+      );
       expect(await waitFor(async () => (await status(stack.emulatorUrl)) === 503)).toBe(true);
       expect((await fetch(`${stack.apiUrl}/health/live`)).status).toBe(200);
 
@@ -121,6 +123,25 @@ describe('skeleton', () => {
     await expect(stack.appDb.query('TRUNCATE audit_log')).rejects.toMatchObject({ code: '42501' });
   });
 
+  test('app_runtime не удаляет задания и операции и не меняет содержимое задания', async () => {
+    const opId = await operationId();
+    const denied = (sql: string, params: unknown[] = []) =>
+      expect(stack.appDb.query(sql, params)).rejects.toMatchObject({ code: '42501' });
+    await denied('DELETE FROM tasks');
+    await denied('DELETE FROM operations WHERE id = $1', [opId]);
+    await denied(`UPDATE tasks SET title = 'changed'`);
+    await denied('DELETE FROM users');
+    await denied(`UPDATE users SET role = 'operator'`);
+    await denied(`INSERT INTO users (login, role, password_hash) VALUES ('x', 'operator', 'x')`);
+    await denied('DELETE FROM operator_actions');
+    await denied(`UPDATE operator_actions SET command = 'x'`);
+    // what the application really needs stays allowed
+    await stack.appDb.query('SELECT count(*) FROM tasks');
+    await stack.appDb.query(`UPDATE operations SET row_version = row_version WHERE id = $1`, [
+      opId,
+    ]);
+  });
+
   test('T-12: «Выполнено» без результата, версии или даты подтверждения отклоняется БД', async () => {
     const opId = await operationId();
     const bad = (sql: string) =>
@@ -133,6 +154,13 @@ describe('skeleton', () => {
       `UPDATE operations SET execution = 'succeeded', external_version = 2, confirmed_at = now() WHERE id = $1`,
     );
     await bad(`UPDATE operations SET execution = 'failed' WHERE id = $1`);
+    // result and version present, confirmation date missing
+    await bad(
+      `UPDATE operations SET execution = 'succeeded', external_version = 2,
+       result = '{"summary":"s","reference":"r"}' WHERE id = $1`,
+    );
+    // failed with a version but without the confirmation date
+    await bad(`UPDATE operations SET execution = 'failed', external_version = 3 WHERE id = $1`);
     await stack.appDb.query(
       `UPDATE operations SET execution = 'succeeded', external_version = 2, confirmed_at = now(),
        result = '{"summary":"s","reference":"r"}' WHERE id = $1`,

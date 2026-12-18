@@ -172,10 +172,13 @@ CREATE TABLE reconciliation_runs (
 -- At most one run at a time.
 CREATE UNIQUE INDEX reconciliation_runs_one_running ON reconciliation_runs ((true)) WHERE status = 'running';
 
--- Privileges for the runtime role. audit_log is append-only for it (INV-7).
+-- Privileges for the runtime role, only what the design needs.
+-- Task content is immutable (no UPDATE/DELETE); operations are never deleted;
+-- audit_log and operator_actions are append-only for it (INV-7).
 GRANT USAGE ON SCHEMA public TO app_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON
-  users, sessions, tasks, operations, outbox, delivery_attempts, inbox_events,
-  operator_actions, discrepancies, reconciliation_runs
+GRANT SELECT ON users TO app_runtime;
+GRANT SELECT, INSERT ON tasks, operator_actions, audit_log TO app_runtime;
+GRANT SELECT, INSERT, UPDATE ON
+  operations, delivery_attempts, inbox_events, discrepancies, reconciliation_runs
 TO app_runtime;
-GRANT SELECT, INSERT ON audit_log TO app_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, outbox TO app_runtime;
