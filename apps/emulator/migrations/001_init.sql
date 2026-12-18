@@ -9,7 +9,10 @@ CREATE TABLE operations (
   version      integer NOT NULL DEFAULT 1 CHECK (version > 0),
   result       jsonb,
   error        jsonb,
-  run_after    timestamptz NOT NULL DEFAULT now(),
+  -- when the execution is due; stored, so a restart neither loses nor restarts the delay
+  run_after    timestamptz NOT NULL,
+  -- every authenticated POST that named this operation, conflicting ones included
+  post_count   integer NOT NULL DEFAULT 1,
   created_at   timestamptz NOT NULL DEFAULT now(),
   updated_at   timestamptz NOT NULL DEFAULT now()
 );
@@ -20,21 +23,22 @@ CREATE TABLE executions (
   id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   operation_id text NOT NULL,
   reference    text NOT NULL,
-  executed_at  timestamptz NOT NULL DEFAULT now()
+  executed_at  timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX executions_reference_idx ON executions (reference);
 
 CREATE TABLE outgoing_events (
-  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id              uuid PRIMARY KEY, -- event_id, the same for every retry
   operation_id    text NOT NULL,
   version         integer NOT NULL,
-  body            jsonb NOT NULL,
+  body            text NOT NULL, -- text, not jsonb: every retry sends and signs the same bytes
   status          text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'undelivered')),
   attempts        integer NOT NULL DEFAULT 0,
   next_attempt_at timestamptz NOT NULL DEFAULT now(),
   created_at      timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX outgoing_events_due_idx ON outgoing_events (next_attempt_at) WHERE status = 'pending';
+CREATE INDEX outgoing_events_order_idx ON outgoing_events (operation_id, version);
 
 CREATE TABLE failure_modes (
   mode            text PRIMARY KEY

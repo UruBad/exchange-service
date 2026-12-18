@@ -13,6 +13,10 @@ const run = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const PG_IMAGE = 'postgres:17-alpine';
 
+/** Credentials the stack gives to the emulator. */
+export const EMULATOR_TOKEN = 'test-emulator-token';
+export const CALLBACK_SECRET = 'test-callback-secret';
+
 export type Proc = { pid: number; kill(signal: NodeJS.Signals): Promise<void> };
 
 export type Stack = {
@@ -24,7 +28,10 @@ export type Stack = {
   workerUrl: string | null;
   spawnWorker(): Promise<Proc>;
   killEmulator(): Promise<void>;
-  startEmulator(): Promise<void>;
+  /** `env` overrides the emulator settings of this start only. */
+  startEmulator(env?: Record<string, string>): Promise<void>;
+  /** One more emulator process on the same emulator database, with its own port. */
+  spawnEmulator(env?: Record<string, string>): Promise<Proc & { url: string }>;
   /** Stops the container without removing it; the data and the host port are kept. */
   stopDb(which: 'app' | 'emulator'): Promise<void>;
   startDb(which: 'app' | 'emulator'): Promise<void>;
@@ -122,7 +129,9 @@ async function waitLive(url: string, child: Child, timeoutMs = 60_000) {
   throw new Error(`${child.label} did not become live:\n${child.output.join('')}`);
 }
 
-export async function startStack(opts: { emulator?: boolean } = {}): Promise<Stack> {
+export async function startStack(
+  opts: { emulator?: boolean; emulatorEnv?: Record<string, string> } = {},
+): Promise<Stack> {
   const withEmulator = opts.emulator ?? true;
   const [app, emu] = await Promise.all([
     startPg('app_owner', 'app_owner', 'app'),
@@ -168,10 +177,19 @@ export async function startStack(opts: { emulator?: boolean } = {}): Promise<Sta
     );
     children.push(apiChild);
 
-    const startEmu = () => {
+    const startEmu = (port = emulatorPort, env: Record<string, string> = {}) => {
       const c = launch(
         'apps/emulator/src/main.ts',
-        { ...commonEnv, PORT: String(emulatorPort), DATABASE_URL: emuUrl },
+        {
+          ...commonEnv,
+          PORT: String(port),
+          DATABASE_URL: emuUrl,
+          EMULATOR_TOKEN,
+          CALLBACK_SECRET,
+          CALLBACK_URL: `${apiUrl}/api/integration/events`,
+          ...opts.emulatorEnv,
+          ...env,
+        },
         'emulator',
       );
       children.push(c);
@@ -217,10 +235,17 @@ export async function startStack(opts: { emulator?: boolean } = {}): Promise<Sta
       async killEmulator() {
         if (emuChild) await emuChild.kill('SIGKILL');
       },
-      async startEmulator() {
+      async startEmulator(env) {
         if (emuChild?.alive) return;
-        emuChild = startEmu();
+        emuChild = startEmu(emulatorPort, env);
         await waitLive(emulatorUrl, emuChild);
+      },
+      async spawnEmulator(env) {
+        const port = await freePort();
+        const url = `http://127.0.0.1:${port}`;
+        const c = startEmu(port, env);
+        await waitLive(url, c);
+        return { url, pid: c.proc.pid as number, kill: (signal) => c.kill(signal) };
       },
       async stopDb(which) {
         await run('docker', ['stop', '-t', '2', pgOf(which).getId()]);

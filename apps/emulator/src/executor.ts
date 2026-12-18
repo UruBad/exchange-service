@@ -1,0 +1,130 @@
+import { randomUUID } from 'node:crypto';
+import {
+  type BeforeApplicationShutdown,
+  Inject,
+  Injectable,
+  type OnApplicationBootstrap,
+} from '@nestjs/common';
+import type { Pool, PoolClient } from 'pg';
+import { DB_POOL } from './db/health.js';
+import { withTx } from './db/tx.js';
+import { type Failure, type OperationRow, type Result, snapshot } from './operations.js';
+import { logError, Poller } from './poller.js';
+
+const BATCH = 50;
+
+/** The business outcome. A failure is an execution too. */
+function outcomeOf(op: OperationRow): { result: Result } | { error: Failure } {
+  const { object_code: code } = op.payload;
+  if (code === 'OBJ-1099') {
+    return { error: { code: 'OBJECT_BLOCKED', message: `Объект ${code} недоступен для работ` } };
+  }
+  return {
+    result: {
+      summary: `Работы на объекте ${code} выполнены`,
+      reference: `ACT-${op.operation_id}`,
+    },
+  };
+}
+
+/** Moves operations forward: accepted -> running -> succeeded or failed. */
+@Injectable()
+export class Executor implements OnApplicationBootstrap, BeforeApplicationShutdown {
+  private poller?: Poller;
+
+  constructor(@Inject(DB_POOL) private readonly db: Pool) {}
+
+  onApplicationBootstrap() {
+    this.poller = new Poller('executor', () => this.step());
+  }
+
+  async beforeApplicationShutdown() {
+    await this.poller?.stop();
+  }
+
+  /** The candidates are only a hint: start and execute check the status again under the lock. */
+  private async step(): Promise<boolean> {
+    const { rows } = await this.db.query<Pick<OperationRow, 'operation_id' | 'status'>>(
+      `SELECT operation_id, status FROM operations
+       WHERE status = 'accepted' OR (status = 'running' AND run_after <= now())
+       ORDER BY run_after LIMIT $1`,
+      [BATCH],
+    );
+    let progress = false;
+    for (const { operation_id: id, status } of rows) {
+      try {
+        const moved = status === 'accepted' ? await this.start(id) : await this.execute(id);
+        progress ||= moved;
+      } catch (err) {
+        // one operation that cannot move must not stop the others
+        logError('operation step failed', err, { operation_id: id });
+      }
+    }
+    return progress;
+  }
+
+  /** accepted -> running. Returns false if another process has already done it. */
+  async start(operationId: string): Promise<boolean> {
+    return withTx(this.db, async (tx) => {
+      const op = await lock(tx, operationId);
+      if (op?.status !== 'accepted') return false;
+      await advance(tx, operationId, { status: 'running' });
+      return true;
+    });
+  }
+
+  /** running -> final. The execution record, the status and the event are one transaction. */
+  async execute(operationId: string): Promise<boolean> {
+    return withTx(this.db, async (tx) => {
+      const op = await lock(tx, operationId);
+      if (op?.status !== 'running') return false;
+      await tx.query('INSERT INTO executions (operation_id, reference) VALUES ($1, $2)', [
+        op.operation_id,
+        op.reference,
+      ]);
+      const outcome = outcomeOf(op);
+      await advance(tx, operationId, {
+        status: 'result' in outcome ? 'succeeded' : 'failed',
+        ...outcome,
+      });
+      return true;
+    });
+  }
+}
+
+async function lock(tx: PoolClient, operationId: string): Promise<OperationRow | undefined> {
+  const { rows } = await tx.query<OperationRow>(
+    'SELECT * FROM operations WHERE operation_id = $1 FOR UPDATE',
+    [operationId],
+  );
+  return rows[0];
+}
+
+/** One change of state: the version grows by 1 and the event with the new state is queued. */
+async function advance(
+  tx: PoolClient,
+  operationId: string,
+  to: Pick<OperationRow, 'status'> & { result?: Result; error?: Failure },
+) {
+  const { rows } = await tx.query<OperationRow>(
+    `UPDATE operations SET status = $2, result = $3, error = $4, version = version + 1,
+            updated_at = clock_timestamp()
+     WHERE operation_id = $1 RETURNING *`,
+    [operationId, to.status, to.result ?? null, to.error ?? null],
+  );
+  const op = rows[0] as OperationRow;
+  const eventId = randomUUID();
+  await tx.query(
+    'INSERT INTO outgoing_events (id, operation_id, version, body) VALUES ($1, $2, $3, $4)',
+    [
+      eventId,
+      op.operation_id,
+      op.version,
+      JSON.stringify({
+        event_id: eventId,
+        ...snapshot(op),
+        occurred_at: op.updated_at.toISOString(),
+      }),
+    ],
+  );
+}
