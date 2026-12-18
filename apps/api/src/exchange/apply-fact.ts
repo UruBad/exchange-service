@@ -216,7 +216,7 @@ export async function applyFact(
       : '';
     await record('fact_applied', `Внешняя система сообщила: ${told}${note}`);
   } else if (foreign) {
-    const reason = `Внешняя система сообщила: ${told}. Факт не применён: под этим ID у неё другое содержание, это результат чужого поручения`;
+    const reason = `Внешняя система сообщила: ${told}. Факт не применён: раньше для этого ID записано различие в содержании, поэтому такие факты не применяются`;
     const repeated = silent && (await hasRecord(tx, op, 'fact_not_ours', reason));
     if (!repeated) await record('fact_not_ours', reason);
   } else if (disposition === 'stale' && !silent) {

@@ -117,7 +117,7 @@ test('409 на отправку: нужна помощь и расхождени
   expect(await operation(id)).toEqual(state);
   expect(await refused(id)).toMatchObject(Array(2).fill({ source: 'callback' }));
   expect((await refused(id)).map((r) => r.reason)).toContainEqual(
-    expect.stringMatching(/выполнено.*не применён.*содержание.*чужого поручения/),
+    expect.stringMatching(/выполнено.*не применён: раньше.*различие в содержании.*не применяются/),
   );
 
   // by a state query, which also tells what the other content is
@@ -218,6 +218,68 @@ test('снятая с контроля: расхождение открыто, �
   expect(await queued(id)).toEqual([]);
   const card = (await olga.get(`/api/operator/operations/${id}`)).body as Fields;
   expect(card.discrepancies).toMatchObject([{ kind: 'content_mismatch', status: 'open' }]);
+});
+
+test.each<[number, string, string]>([
+  [202, 'операции там уже нет', 'DELETE FROM operations WHERE operation_id = $1 AND $2 <> $3'],
+  [
+    200,
+    'там теперь наше содержание',
+    'UPDATE operations SET reference = $2, payload = $3 WHERE operation_id = $1',
+  ],
+])(
+  'различие уже записано, повтор получил %i (%s): сразу нужна помощь',
+  async (code, _name, change) => {
+    const { task, operation: id } = await taken();
+    await deliver();
+    await exchange.withholdEvents();
+    await stack.emulatorDb.query(change, [id, task, JSON.stringify(OURS)]);
+    const { row_version } = await operation(id);
+    const retry = { row_version: Number(row_version) };
+    expect((await olga.post(`/api/operator/operations/${id}/retry`, retry)).status).toBe(200);
+    expect(await deliver()).toBe('sent');
+
+    expect((await exchange.attempts(id)).at(-1)).toMatchObject({ code: String(code) });
+    expect(await operation(id)).toMatchObject({
+      delivery: 'needs_help',
+      delivery_reason: expect.stringMatching(/ответ.*не применён.*различие в содержании/i),
+      execution: 'unconfirmed',
+      external_version: 0,
+    });
+    expect(await exchange.queue(id)).toBeUndefined();
+    expect(await deliver()).toBe('idle');
+    const items = (await queued(id)).filter((item) => item.type === 'operation');
+    expect(items).toMatchObject([{ recommended_action: expect.stringMatching(/не поможет/) }]);
+    // this answer is about our content, so the record must not say that it is not
+    const { reason } = (await refused(id)).at(-1);
+    expect(reason).toMatch(/раньше для этого ID записано различие в содержании/);
+    expect(reason).not.toMatch(/у неё другое/);
+  },
+);
+
+test('незнакомые поля содержания не считаются различием', async () => {
+  const { task, operation: id } = await create();
+  await exchange.withholdEvents();
+  await postForeign(id, { reference: task, payload: OURS });
+  await expect.poll(async () => (await exchange.outgoing(id)).length).toBe(2);
+  const set = (payload: object) =>
+    stack.emulatorDb.query('UPDATE operations SET payload = $2 WHERE operation_id = $1', [
+      id,
+      JSON.stringify(payload),
+    ]);
+  await set({ ...OURS, priority: 'high' });
+  expect(outcome(await queryState(id))).toEqual([200, 'applied']);
+  expect(await discrepancies(id)).toEqual([]);
+
+  // neither is a change of them a new difference, once a person has settled the known one
+  await set({ ...OURS, title: 'Иное', priority: 'high' });
+  expect(outcome(await queryState(id))).toEqual([200, 'conflict']);
+  const [found] = await discrepancies(id);
+  const path = `/api/operator/discrepancies/${found.id}/close`;
+  expect((await olga.post(path, { row_version: 1, reason: 'разобрано' })).status).toBe(200);
+  await set({ ...OURS, title: 'Иное', priority: 'low' });
+  expect(outcome(await queryState(id))).toEqual([200, 'conflict']);
+  expect(await discrepancies(id)).toMatchObject([{ status: 'closed' }]);
 });
 
 describe('совет', () => {

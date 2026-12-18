@@ -83,6 +83,13 @@ export async function startProxy(targetUrl: string) {
     },
     /** Passes on what is held and holds nothing more. */
     release,
+    /** The links of now are lost and neither side is told, not even when the other one hangs up. */
+    silence() {
+      for (const { client, target } of links) {
+        client.pause();
+        target?.pause();
+      }
+    },
     /** Resolves when the bytes of at least one connection are held. */
     async waitHeld(timeoutMs = 10_000) {
       if (held() > 0) return;

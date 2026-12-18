@@ -5,6 +5,12 @@ import { closeBySystem, openDiscrepancy } from './discrepancies.js';
 import type { Disposition, ExternalState } from './fact.js';
 import type { OperationRow } from './lock.js';
 
+/** Only what we send can differ: the other side may add fields of its own to the payload. */
+function comparable({ reference, payload }: ExternalState['content']): ExternalState['content'] {
+  const { title, object_code, instructions } = payload as Record<string, unknown>;
+  return { reference, payload: { title, object_code, instructions } };
+}
+
 const OTHER_CONTENT = 'Под ID нашей операции у внешней системы поручение с другим содержанием';
 
 /** The content we send for this operation, in the form the external system returns it. */
@@ -27,12 +33,13 @@ export async function applyState(
   ctx: FactContext,
 ): Promise<Disposition> {
   const ours = await ourContent(tx, op);
-  if (canonical(ours) !== canonical(content)) {
+  const theirs = comparable(content);
+  if (canonical(ours) !== canonical(theirs)) {
     const id = await openDiscrepancy(tx, {
       externalOperationId: op.id,
       kind: 'content_mismatch',
       ours,
-      theirs: content,
+      theirs,
       ...ctx,
       reason: OTHER_CONTENT,
     });

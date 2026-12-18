@@ -73,7 +73,7 @@ export async function beginRun(
 ): Promise<{ id: string; boundaryAt: Date } | null> {
   await pool.query(
     `UPDATE reconciliation_runs SET status = 'failed', finished_at = clock_timestamp(),
-            error = 'Запуск прерван: процесс, который его вёл, остановился'
+            error = 'Запуск прерван: процесс остановился или потерял соединение с базой'
      WHERE status = 'running'`,
   );
   if (actor.kind === 'user') await requestRun(pool, actor.id);

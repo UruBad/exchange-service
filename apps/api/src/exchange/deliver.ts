@@ -168,8 +168,11 @@ async function settle(deps: DeliverDeps, claim: Claim, outcome: SendOutcome, tra
     );
     if (outcome.kind === 'fact') {
       // a fact is true whoever holds the lease
-      await applyFact(tx, op, outcome.fact, { source: 'send_response', actor: WORKER });
-      return;
+      const context = { source: 'send_response', actor: WORKER } as const;
+      const disposition = await applyFact(tx, op, outcome.fact, context);
+      // The first fact about an operation is refused only for other content. The next answer would
+      // be refused too, so there is nothing to wait for.
+      if (disposition !== 'conflict') return;
     }
     if (outcome.kind === 'id_conflict') {
       // also true whoever holds the lease, and an accepted operation must learn it too
@@ -186,6 +189,8 @@ async function settle(deps: DeliverDeps, claim: Claim, outcome: SendOutcome, tra
 
     if (outcome.kind === 'rejected') {
       await changeDelivery(tx, op, 'rejected', outcome.message);
+    } else if (outcome.kind === 'fact') {
+      await changeDelivery(tx, op, 'needs_help', FACT_REFUSED);
     } else if (outcome.kind !== 'transient') {
       await changeDelivery(tx, op, 'needs_help', outcome.detail);
     } else if (queued.attempts_in_cycle === 0) {
@@ -215,6 +220,8 @@ async function settle(deps: DeliverDeps, claim: Claim, outcome: SendOutcome, tra
   });
 }
 
+const FACT_REFUSED =
+  'Внешняя система ответила на отправку, но ответ не применён: раньше для этого ID записано различие в содержании';
 const spent = (attempts: number) => `Автоматические попытки кончились (${attempts})`;
 
 /**

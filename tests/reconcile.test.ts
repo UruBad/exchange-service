@@ -5,12 +5,15 @@ import { createPool } from '../apps/api/src/db/pool.js';
 import { withTx } from '../apps/api/src/db/tx.js';
 import { deliverOnce } from '../apps/api/src/exchange/deliver.js';
 import { ExternalClient } from '../apps/api/src/exchange/external-client.js';
-import { runReconciliation } from '../apps/api/src/reconcile/reconcile.js';
+import { type RunResult, runReconciliation } from '../apps/api/src/reconcile/reconcile.js';
+import { takeRunLock } from '../apps/api/src/reconcile/run-lock.js';
+import { beginRun } from '../apps/api/src/reconcile/runs.js';
 import { type Client, loginAs, type Reply } from './support/client.js';
 import { exchangeOf, type Ids } from './support/exchange.js';
 import { type Call, type Gateway, startGateway } from './support/gateway.js';
 import { latch } from './support/latch.js';
 import { applicationIsBlocked } from './support/locks.js';
+import { startProxy } from './support/proxy.js';
 import { EMULATOR_TOKEN, type Proc, type Stack, startStack } from './support/stack.js';
 
 let stack: Stack;
@@ -438,6 +441,15 @@ describe('выгрузка', () => {
     ['обрыв', (call) => void call.res.destroy(), /Нет связи/],
     ['половина ответа', (call, first) => call.answer(200, first.slice(0, 1000)), /не разобрать/],
     ['указатель повторён', (call, first) => call.answer(200, first), /указатель/],
+    [
+      'указатель пошёл назад',
+      (call, first) => {
+        // from there on the pages are honest again, so the export would look whole
+        if (call.path.includes('cursor=%2100001')) return void call.relay();
+        call.answer(200, JSON.stringify({ ...JSON.parse(first), next_cursor: '!00001' }));
+      },
+      /указатель/,
+    ],
     ['403', (call) => call.answer(403, '{}'), /403/],
   ])(
     'вторая страница, %s: запуск неудачен, «у них нет» не открыто',
@@ -538,6 +550,37 @@ describe('выгрузка', () => {
     await deliver();
     expect((await operation(next)).delivery).toBe('accepted');
   });
+});
+
+test('БД эмулятора перезапущена во время запуска: неудача без ложных выводов, следующий работает', async () => {
+  const { operation: gone } = await done();
+  await forget(gone);
+  const { operation: late } = await accepted();
+  const arrived = latch<Call>();
+  gateway.handle((call) => {
+    gateway.handle((next) => next.relay());
+    arrived.open(call);
+  });
+  const result = run(15_000);
+  const call = await arrived.opened;
+  try {
+    await stack.stopDb('emulator');
+    await call.relay();
+    expect(await result).toMatchObject({ status: 'failed', compared: 0, fixed: 0, opened: 0 });
+  } finally {
+    await stack.startDb('emulator');
+  }
+  expect(await discrepancies()).toEqual([]);
+  const [{ error }] = await sql('SELECT error FROM reconciliation_runs');
+  expect(error).toMatch(/Выгрузка оборвалась.*недоступна \(503\)/);
+  await expect.poll(async () => (await run(15_000))?.status, { timeout: 15_000 }).toBe('completed');
+  expect((await operation(late)).execution).toBe('succeeded');
+  expect((await discrepancies()).map((d) => d.slice(0, 2)).sort()).toEqual(
+    [
+      [gone, 'missing_externally'],
+      [late, 'missed_update'],
+    ].sort(),
+  );
 });
 
 describe('обратный вызов во время запуска', () => {
@@ -688,6 +731,69 @@ describe('один запуск в каждый момент', () => {
   });
 });
 
+test('другой процесс уже признал запуск неудачным: он не становится удачным', async () => {
+  await accepted();
+  const { result, answer } = await heldRun();
+  // what a worker does that got the lock while the first one has not noticed its loss
+  const next = await beginRun(stack.appDb, { actor: RECONCILER });
+  answer();
+  const first = await result;
+  expect(first).toMatchObject({ status: 'failed' });
+  const rows = await sql('SELECT id, status, error FROM reconciliation_runs ORDER BY created_at');
+  expect(rows).toEqual([
+    {
+      id: (first as RunResult).runId,
+      status: 'failed',
+      error: expect.stringMatching(/остановился или потерял соединение с базой/),
+    },
+    { id: next?.id, status: 'running', error: null },
+  ]);
+});
+
+describe('соединение с замком', () => {
+  const holder = async () =>
+    (
+      await sql(
+        `SELECT a.pid, a.client_port FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+         WHERE l.locktype = 'advisory' AND l.granted`,
+      )
+    )[0];
+
+  test('связь молча пропала: release не ждёт её возвращения', async () => {
+    const url = new URL((stack.appDb.options as { connectionString: string }).connectionString);
+    const proxy = await startProxy(`http://${url.host}`);
+    url.host = new URL(proxy.url).host;
+    const pool = createPool(url.href);
+    try {
+      const lock = await takeRunLock(pool);
+      expect(await holder()).toBeDefined();
+      proxy.silence();
+      const started = Date.now();
+      await lock?.release();
+      expect(Date.now() - started).toBeLessThan(5000);
+    } finally {
+      await pool.end();
+      await proxy.close();
+    }
+  }, 15_000);
+
+  test('сервер сам проверяет, жив ли держатель замка', async () => {
+    const lock = await takeRunLock(stack.appDb);
+    try {
+      const { client_port } = await holder();
+      const port = client_port.toString(16).toUpperCase().padStart(4, '0');
+      const [{ sockets }] = await sql(
+        `SELECT pg_read_file('/proc/net/tcp') || pg_read_file('/proc/net/tcp6') AS sockets`,
+      );
+      // "02:" is the keepalive timer, then its time left in hundredths of a second
+      const left = new RegExp(`:${port} 01 \\S+ 02:([0-9A-F]+)`).exec(sockets)?.[1];
+      expect(Number.parseInt(left ?? '', 16)).toBeLessThanOrEqual(1000);
+    } finally {
+      await lock?.release();
+    }
+  });
+});
+
 describe('процесс worker', () => {
   const start = async (env: Record<string, string> = {}) => {
     const worker = await stack.spawnWorker({
@@ -739,6 +845,32 @@ describe('процесс worker', () => {
     const next = await post();
     await expect.poll(async () => (await runOf(next)).status).toBe('completed');
     expect((await operation(lost)).execution).toBe('succeeded');
+  });
+
+  test('БД приложения перезапущена во время запуска: тот же процесс ведёт следующий', async () => {
+    const { operation: late } = await accepted();
+    const worker = await start({ DB_RETRY_PAUSE_MS: '200' });
+    const held = latch<Call>();
+    gateway.handle((call) => (isList(call) ? held.open(call) : call.relay()));
+    const old = await post();
+    await held.opened;
+    try {
+      await stack.stopDb('app');
+    } finally {
+      await stack.startDb('app');
+    }
+    gateway.reset();
+    await expect.poll(async () => (await runOf(old)).status, { timeout: 15_000 }).toBe('failed');
+    expect((await operation(late)).execution).toBe('unconfirmed');
+    await expect
+      .poll(async () => (await olga.get('/api/me')).status, { timeout: 15_000 })
+      .toBe(200);
+    const next = await post();
+    await expect
+      .poll(async () => (await runOf(next)).status, { timeout: 15_000 })
+      .toBe('completed');
+    expect((await operation(late)).execution).toBe('succeeded');
+    expect(worker.alive()).toBe(true);
   });
 
   test('SIGTERM во время запуска: процесс не ждёт выгрузку, запуск неудачен', async () => {
