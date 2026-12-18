@@ -370,6 +370,21 @@ describe('временная ошибка', () => {
   });
 });
 
+test('лимит уменьшили, пока операция ждёт повтора: причина остаётся последней известной', async () => {
+  const { operation: id } = await create();
+  gateway.handle((call) => call.answer(503, ''));
+  await deliver();
+  await makeDue(id);
+  expect(await deliver({ maxAttempts: 1 })).toBe('exhausted');
+  expect(gateway.calls).toHaveLength(1);
+  const op = await operation(id);
+  expect(op.delivery).toBe('needs_help');
+  expect(op.delivery_reason).toBe(
+    'Автоматические попытки кончились (1). Внешняя система временно недоступна (503)',
+  );
+  expect(await attempts(id)).toMatchObject([{ outcome: 'transient_error' }]);
+});
+
 describe('отказ без повтора', () => {
   async function refusedAs(id: string, delivery: string, outcome: string, code: string) {
     expect(await queue(id)).toBeUndefined();
@@ -455,6 +470,41 @@ describe('отказ без повтора', () => {
     expect((await operation(id)).delivery).toBe('accepted');
   });
 
+  test.each<[string, number, (id: string) => string]>([
+    ['в годном ответе', 202, (id) => factBody(id, { echo: EMULATOR_TOKEN })],
+    ['в отказе', 422, () => JSON.stringify({ code: 'X', message: `Токен ${EMULATOR_TOKEN}` })],
+    ['записан через \\u', 202, (id) => factBody(id, { echo: '@' }).replace('@', escapedToken)],
+  ])('в ответе наш токен, %s: неразборчиво, хранится со звёздочками', async (_n, code, body) => {
+    const { operation: id } = await create();
+    gateway.handle((call) => call.answer(code, body(id)));
+    await deliver();
+    await refusedAs(id, 'needs_help', 'unreadable', String(code));
+    const [{ response_excerpt: excerpt }] = await attempts(id);
+    expect(excerpt).toContain('***');
+    expect(excerpt).not.toContain(escapedToken);
+    expect(await dump()).not.toContain(EMULATOR_TOKEN);
+  });
+
+  test('наш токен в ответе 503 не отменяет повтор', async () => {
+    const { operation: id } = await create();
+    gateway.handle((call) => call.answer(503, `Bearer ${EMULATOR_TOKEN}`));
+    await deliver();
+    expect(await attempts(id)).toMatchObject([
+      { outcome: 'transient_error', response_excerpt: 'Bearer ***' },
+    ]);
+  });
+
+  /** The first letter written as \u0074: the same JSON value in other characters. */
+  const escapedToken = `\\u${EMULATOR_TOKEN.charCodeAt(0).toString(16).padStart(4, '0')}${EMULATOR_TOKEN.slice(1)}`;
+  const dump = async () =>
+    (
+      await stack.appOwnerDb.query(
+        `SELECT (SELECT string_agg(a::text, '') FROM delivery_attempts a)
+             || (SELECT string_agg(l::text, '') FROM audit_log l)
+             || (SELECT string_agg(o::text, '') FROM operations o) AS dump`,
+      )
+    ).rows[0].dump;
+
   test('отрывок ответа: до 500 символов, без U+0000, без половин символа и без токена', async () => {
     const tail = `😀\0\x01"${EMULATOR_TOKEN}"`;
     for (const body of [
@@ -471,16 +521,11 @@ describe('отказ без повтора', () => {
       expect(excerpt.isWellFormed()).toBe(true);
     }
     const { operation: id } = await create();
-    const message = `Токен ${EMULATOR_TOKEN} ${'м'.repeat(2000)}`;
+    const message = 'м'.repeat(2000);
     gateway.handle((call) => call.answer(422, JSON.stringify({ code: 'X', message })));
     await deliver();
     expect((await operation(id)).delivery_reason.length).toBeLessThanOrEqual(500);
-    const { rows } = await stack.appOwnerDb.query(
-      `SELECT (SELECT string_agg(a::text, '') FROM delivery_attempts a)
-           || (SELECT string_agg(l::text, '') FROM audit_log l)
-           || (SELECT string_agg(o::text, '') FROM operations o) AS dump`,
-    );
-    expect(rows[0].dump).not.toContain(EMULATOR_TOKEN.slice(0, 12));
+    expect(await dump()).not.toContain(EMULATOR_TOKEN.slice(0, 12));
   });
 });
 
@@ -644,6 +689,17 @@ describe('процесс worker', () => {
     await stack.startEmulator(FAST);
     await expect.poll(() => settled(ids), { timeout: 60_000 }).toBe(50);
 
+    // a callback may confirm an operation before its sender has recorded the answer
+    const outcomes = async () =>
+      (
+        await stack.appOwnerDb.query(
+          `SELECT DISTINCT outcome FROM delivery_attempts WHERE operation_id = ANY($1)`,
+          [operations],
+        )
+      ).rows.map((r) => r.outcome);
+    await expect.poll(outcomes).not.toContain('in_flight');
+    expect(await outcomes()).not.toContain('abandoned');
+
     const { rows: overlapping } = await stack.appOwnerDb.query(
       `SELECT a.operation_id FROM delivery_attempts a JOIN delivery_attempts b
          ON b.operation_id = a.operation_id AND b.number > a.number
@@ -735,9 +791,26 @@ describe('nextDelayMs и конфигурация', () => {
     });
   });
 
+  test.each([
+    ['25000', '30000'],
+    ['5000', '10000'],
+    ['500', '1000'],
+  ])('таймаут %s при аренде %s допустим', (SEND_TIMEOUT_MS, LEASE_MS) => {
+    expect(loadConfig({ ...env, SEND_TIMEOUT_MS, LEASE_MS }).delivery).toMatchObject({
+      sendTimeoutMs: Number(SEND_TIMEOUT_MS),
+      leaseMs: Number(LEASE_MS),
+    });
+  });
+
   test.each<[string, Record<string, string>]>([
     ['таймаут равен аренде', { SEND_TIMEOUT_MS: '30000' }],
     ['аренда короче таймаута', { LEASE_MS: '9000' }],
+    ['до аренды 10 с меньше 5 с', { LEASE_MS: '10000', SEND_TIMEOUT_MS: '5001' }],
+    ['до аренды 30 с меньше 5 с', { SEND_TIMEOUT_MS: '25001' }],
+    ['короткая аренда, таймаут больше половины', { LEASE_MS: '1000', SEND_TIMEOUT_MS: '501' }],
+    ['отправителей больше, чем соединений', { WORKER_PARALLEL: '11' }],
+    ['кавычка в токене', { EMULATOR_TOKEN: 'a"b' }],
+    ['обратная косая черта в токене', { EMULATOR_TOKEN: 'a\\b' }],
     ['нет адреса', { EMULATOR_URL: '' }],
     ['адрес не HTTP', { EMULATOR_URL: 'ftp://x' }],
     ['нет токена', { EMULATOR_TOKEN: '' }],

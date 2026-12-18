@@ -94,8 +94,10 @@ async function tryClaim(
     [op.id],
   );
   if (queued.attempts_in_cycle >= cfg.maxAttempts) {
-    const last = abandoned ? 'последняя прервана, её исход неизвестен' : 'исход неизвестен';
-    await changeDelivery(tx, op, 'needs_help', `${spent(queued.attempts_in_cycle)}: ${last}`);
+    // Without an interrupted attempt the limit was lowered during the pause: the last error is known.
+    const last = abandoned ? 'Последняя прервана, её исход неизвестен' : op.delivery_reason;
+    const reason = `${spent(queued.attempts_in_cycle)}. ${last ?? 'Исход неизвестен'}`;
+    await changeDelivery(tx, op, 'needs_help', reason);
     return 'exhausted';
   }
 

@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import type { AddressInfo } from 'node:net';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.js';
@@ -14,4 +15,5 @@ app.enableShutdownHooks();
 app.use('/operations', bearerAuth(config.token));
 app.useBodyParser('json');
 await app.listen(config.port, config.host);
-console.log(JSON.stringify({ msg: 'emulator listening', port: config.port }));
+const { port } = app.getHttpServer().address() as AddressInfo; // PORT=0 lets the system choose
+console.log(JSON.stringify({ msg: 'emulator listening', port }));

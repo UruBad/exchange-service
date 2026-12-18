@@ -1,6 +1,8 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { withTx } from '../apps/api/src/db/tx.js';
+import { isDatabaseUnavailable } from '../apps/api/src/http/error.filter.js';
+import { databaseUnavailable as isEmulatorDatabaseUnavailable } from '../apps/emulator/src/error.filter.js';
 import { type Reply, readReply } from './support/client.js';
 import { applicationIsBlocked } from './support/locks.js';
 import { CALLBACK_SECRET, type Stack, startStack } from './support/stack.js';
@@ -317,6 +319,28 @@ describe('размер тела', () => {
     } as RequestInit);
     expect(res.status).toBe(413);
   });
+});
+
+test.each(['/api/integration/events/', '/API/Integration/Events', '/api/integration/events?x=1'])(
+  'адрес %s: тело тоже читается как есть',
+  async (path) => {
+    const id = await newOperation();
+    // spaces that parsing and writing JSON again would lose, so only the raw bytes fit the signature
+    const raw = Buffer.from(JSON.stringify(event(id), null, 2));
+    const res = await fetch(`${stack.apiUrl}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-signature': sign(raw) },
+      body: raw,
+    });
+    expect(answer(await readReply(res))).toEqual([200, 'applied']);
+  },
+);
+
+test('EAI_AGAIN: имя БД временно не разрешается, это недоступность БД', () => {
+  const err = Object.assign(new Error('getaddrinfo EAI_AGAIN app-db'), { code: 'EAI_AGAIN' });
+  expect(isDatabaseUnavailable(err)).toBe(true);
+  expect(isEmulatorDatabaseUnavailable(err)).toBe(true);
+  expect(isDatabaseUnavailable(Object.assign(new Error('x'), { code: '23505' }))).toBe(false);
 });
 
 test('остальные маршруты по-прежнему разбирают JSON', async () => {

@@ -20,7 +20,10 @@ import { type Disposition, parseFact } from './fact.js';
 import { lockOperation } from './lock.js';
 import { isId, isObject, parseJson } from './wire.js';
 
-export const EVENTS_PATH = '/api/integration/events';
+const EVENTS_PATH = '/api/integration/events';
+
+/** The router ignores letter case and one slash at the end, so the raw body reader does too. */
+export const isEventsPath = (path: string) => path.toLowerCase().replace(/\/$/, '') === EVENTS_PATH;
 
 /** Why a signed event is set aside for a person instead of being applied. */
 type Quarantine = { reason: string };

@@ -49,20 +49,52 @@ export type Stack = {
   stop(): Promise<void>;
 };
 
-async function freePort(): Promise<number> {
-  return new Promise((ok, fail) => {
-    const srv = createServer();
-    srv.once('error', fail);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close(() => ok(port));
-    });
+/**
+ * For the databases and the main emulator, whose addresses must outlive a restart. The range is
+ * below the ports a system hands out itself, so only another stack could take the same one.
+ */
+const randomPort = (from: number) => () => from + Math.floor(Math.random() * 6_000);
+const databasePort = randomPort(20_000);
+const emulatorPort = randomPort(26_000);
+const PORT_TAKEN = /EADDRINUSE|address already in use|port is already allocated/i;
+
+/** Docker may share a port with a process that listens on 127.0.0.1 without reporting an error. */
+async function assertFree(port: number) {
+  const probe = createServer();
+  await new Promise<void>((ok, fail) => {
+    probe.once('error', fail);
+    probe.listen(port, '127.0.0.1', ok);
   });
+  await new Promise((ok) => probe.close(ok));
 }
 
-async function startPg(user: string, password: string, db: string) {
-  const hostPort = await freePort();
+/** Calls `start` with a port, and again with another one while the port turns out to be taken. */
+export async function onFixedPort<T>(
+  start: (port: number) => Promise<T>,
+  pick: () => number,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const port = pick();
+      await assertFree(port);
+      return await start(port);
+    } catch (err) {
+      if (attempt >= 5 || !PORT_TAKEN.test(String(err))) throw err;
+    }
+  }
+}
+
+/** Waits for every start; if one failed, stops the others and throws its error. */
+export async function allOrNone<T>(starting: Promise<T>[], stop: (started: T) => Promise<unknown>) {
+  const results = await Promise.allSettled(starting);
+  const started = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  const failed = results.find((r) => r.status === 'rejected');
+  if (!failed) return started;
+  await Promise.allSettled(started.map(stop));
+  throw failed.reason;
+}
+
+export async function startPg(user: string, password: string, db: string, hostPort: number) {
   const container = await new PostgreSqlContainer(PG_IMAGE)
     .withUsername(user)
     .withPassword(password)
@@ -71,6 +103,8 @@ async function startPg(user: string, password: string, db: string) {
     .start();
   return { container, hostPort };
 }
+
+type StartedPg = Awaited<ReturnType<typeof startPg>>;
 
 function pgUrl(user: string, password: string, port: number, db: string) {
   return `postgres://${user}:${password}@127.0.0.1:${port}/${db}`;
@@ -132,19 +166,16 @@ function launch(file: string, env: Record<string, string>, label: string): Child
   return child;
 }
 
-async function waitLive(url: string, child: Child, timeoutMs = 60_000) {
+/** Waits until the process listens and returns its address: with port 0 only the process knows it. */
+async function listening(child: Child, timeoutMs = 60_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!child.alive) throw new Error(`${child.label} exited early:\n${child.output.join('')}`);
-    try {
-      const res = await fetch(`${url}/health/live`);
-      if (res.ok) return;
-    } catch {
-      // not listening yet
-    }
-    await new Promise((r) => setTimeout(r, 150));
+    const port = /listening","port":(\d+)/.exec(child.output.join(''))?.[1];
+    if (port) return `http://127.0.0.1:${port}`;
+    await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`${child.label} did not become live:\n${child.output.join('')}`);
+  throw new Error(`${child.label} did not start to listen:\n${child.output.join('')}`);
 }
 
 export async function startStack(
@@ -152,13 +183,17 @@ export async function startStack(
     emulator?: boolean;
     emulatorEnv?: Record<string, string>;
     apiEnv?: Record<string, string>;
+    pickEmulatorPort?: () => number;
   } = {},
 ): Promise<Stack> {
   const withEmulator = opts.emulator ?? true;
-  const [app, emu] = await Promise.all([
-    startPg('app_owner', 'app_owner', 'app'),
-    startPg('emulator', 'emulator', 'emulator'),
-  ]);
+  const [app, emu] = (await allOrNone(
+    [
+      onFixedPort((port) => startPg('app_owner', 'app_owner', 'app', port), databasePort),
+      onFixedPort((port) => startPg('emulator', 'emulator', 'emulator', port), databasePort),
+    ],
+    (db) => db.container.stop(),
+  )) as [StartedPg, StartedPg];
   const containers: StartedPostgreSqlContainer[] = [app.container, emu.container];
   const children: Child[] = [];
   const pools: Pool[] = [];
@@ -182,27 +217,21 @@ export async function startStack(
     const emulatorDb = makePool(emuUrl);
     pools.push(appDb, appOwnerDb, emulatorDb);
 
-    const [apiPort, emulatorPort] = await Promise.all([freePort(), freePort()]);
-    const apiUrl = `http://127.0.0.1:${apiPort}`;
-    const emulatorUrl = `http://127.0.0.1:${emulatorPort}`;
     const commonEnv = { HOST: '127.0.0.1', SCHEDULES: 'off' };
-    const appEnv = {
+    const appEnv = (emulatorUrl: string) => ({
       ...commonEnv,
       DATABASE_URL: appRuntimeUrl,
       EMULATOR_URL: emulatorUrl,
       EMULATOR_TOKEN,
       CALLBACK_SECRET,
+    });
+    const start = (file: string, env: Record<string, string>, label: string) => {
+      const c = launch(file, env, label);
+      children.push(c);
+      return c;
     };
-
-    const apiChild = launch(
-      'apps/api/src/main.ts',
-      { ...appEnv, PORT: String(apiPort), ...opts.apiEnv },
-      'api',
-    );
-    children.push(apiChild);
-
-    const startEmu = (port = emulatorPort, env: Record<string, string> = {}) => {
-      const c = launch(
+    const startEmu = (port: number, callbackBase: string, env: Record<string, string> = {}) =>
+      start(
         'apps/emulator/src/main.ts',
         {
           ...commonEnv,
@@ -210,21 +239,38 @@ export async function startStack(
           DATABASE_URL: emuUrl,
           EMULATOR_TOKEN,
           CALLBACK_SECRET,
-          CALLBACK_URL: `${apiUrl}/api/integration/events`,
+          CALLBACK_URL: `${callbackBase}/api/integration/events`,
           ...opts.emulatorEnv,
           ...env,
         },
         'emulator',
       );
-      children.push(c);
-      return c;
-    };
-    let emuChild: Child | null = withEmulator ? startEmu() : null;
 
-    await Promise.all([
-      waitLive(apiUrl, apiChild),
-      emuChild ? waitLive(emulatorUrl, emuChild) : null,
-    ]);
+    // each of the two needs the address of the other, so a taken port restarts both
+    const {
+      port: mainPort,
+      emulatorUrl,
+      apiUrl,
+      apiChild,
+      ...main
+    } = await onFixedPort(async (port) => {
+      const emulatorUrl = `http://127.0.0.1:${port}`;
+      const apiChild = start(
+        'apps/api/src/main.ts',
+        { ...appEnv(emulatorUrl), PORT: '0', ...opts.apiEnv },
+        'api',
+      );
+      const apiUrl = await listening(apiChild);
+      const emuChild = withEmulator ? startEmu(port, apiUrl) : null;
+      try {
+        if (emuChild) await listening(emuChild);
+      } catch (err) {
+        await apiChild.kill('SIGKILL');
+        throw err;
+      }
+      return { port, emulatorUrl, apiUrl, apiChild, emuChild };
+    }, opts.pickEmulatorPort ?? emulatorPort);
+    let emuChild = main.emuChild;
 
     const spawnedWorkers: { url: string }[] = [];
     const pgOf = (which: 'app' | 'emulator') => (which === 'app' ? app.container : emu.container);
@@ -240,16 +286,12 @@ export async function startStack(
       },
       apiOutput: () => apiChild.output.join(''),
       async spawnWorker(env) {
-        const port = await freePort();
-        const url = `http://127.0.0.1:${port}`;
-        const c = launch(
+        const c = start(
           'apps/api/src/worker.ts',
-          { ...appEnv, WORKER_PORT: String(port), ...env },
+          { ...appEnv(emulatorUrl), WORKER_PORT: '0', ...env },
           'worker',
         );
-        children.push(c);
-        await waitLive(url, c);
-        spawnedWorkers.push({ url });
+        spawnedWorkers.push({ url: await listening(c) });
         return asProc(c);
       },
       emulatorProcess() {
@@ -264,15 +306,12 @@ export async function startStack(
       },
       async startEmulator(env) {
         if (emuChild?.alive) return;
-        emuChild = startEmu(emulatorPort, env);
-        await waitLive(emulatorUrl, emuChild);
+        emuChild = startEmu(mainPort, apiUrl, env);
+        await listening(emuChild);
       },
       async spawnEmulator(env) {
-        const port = await freePort();
-        const url = `http://127.0.0.1:${port}`;
-        const c = startEmu(port, env);
-        await waitLive(url, c);
-        return { url, ...asProc(c) };
+        const c = startEmu(0, apiUrl, env);
+        return { url: await listening(c), ...asProc(c) };
       },
       async stopDb(which) {
         await run('docker', ['stop', '-t', '2', pgOf(which).getId()]);

@@ -2,12 +2,12 @@ import { type ArgumentsHost, Catch, type ExceptionFilter, HttpException } from '
 
 type Res = { status(code: number): Res; json(body: unknown): void; headersSent: boolean };
 
-function databaseUnavailable(err: unknown): boolean {
+export function databaseUnavailable(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err instanceof AggregateError) return err.errors.some(databaseUnavailable);
   const code = String((err as { code?: unknown }).code ?? '');
   return (
-    /^(ECONN|ETIMEDOUT|EPIPE|ENOTFOUND|08|57P0|53300)/.test(code) ||
+    /^(ECONN|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|08|57P0|53300)/.test(code) ||
     // pg reports its own timeouts and dropped connections by message only
     /timeout exceeded|read timeout|connection (terminated|timeout|error)/i.test(err.message)
   );

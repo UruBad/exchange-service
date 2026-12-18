@@ -19,7 +19,8 @@ export type Trace = { code: string; excerpt: string | null };
 
 const MAX_TEXT = 500;
 
-type Answer = { status: number; bytes: Buffer; complete: boolean };
+/** `body` is undefined if the answer is too long or is not JSON. */
+type Answer = { status: number; text: string; body: unknown; echoesToken: boolean };
 
 /** The only code that calls the external system. */
 export class ExternalClient {
@@ -52,16 +53,20 @@ export class ExternalClient {
     }
     const trace = {
       code: String(answer.status),
-      excerpt: this.storable(answer.bytes.toString('utf8')) || null,
+      excerpt: this.storable(answer.text) || null,
     };
     return { ...this.classify(op, answer), trace };
   }
 
-  private classify(op: OutgoingOperation, { status, bytes, complete }: Answer): SendOutcome {
+  private classify(op: OutgoingOperation, { status, body, echoesToken }: Answer): SendOutcome {
     if (status === 408 || status === 429 || status >= 500) {
       return { kind: 'transient', detail: `Внешняя система временно недоступна (${status})` };
     }
-    const body = complete ? parseJson(bytes) : undefined;
+    if (echoesToken) {
+      // nothing from it may be stored as a fact or shown as a reason
+      const detail = `В ответе внешней системы наш токен доступа (${status}), ответ не использован. Операция могла быть принята: запросите её состояние`;
+      return { kind: 'malformed', detail };
+    }
     if (status >= 200 && status < 300) {
       const fact = parseFact(body);
       if (fact?.operationId === op.operationId) return { kind: 'fact', fact };
@@ -103,8 +108,17 @@ export class ExternalClient {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) break; // leaving the loop cancels the rest
     }
-    const complete = size <= MAX_BODY_BYTES;
-    return { status: res.status, bytes: Buffer.concat(chunks), complete };
+    return this.read(res.status, Buffer.concat(chunks));
+  }
+
+  private read(status: number, bytes: Buffer): Answer {
+    const raw = bytes.toString('utf8');
+    const body = bytes.length <= MAX_BODY_BYTES ? parseJson(bytes) : undefined;
+    // JSON may write any character as an escape, so the token is looked for in the values too
+    const decoded = JSON.stringify(body) ?? '';
+    const escaped = !raw.includes(this.cfg.token) && decoded.includes(this.cfg.token);
+    const text = escaped ? decoded : raw;
+    return { status, text, body, echoesToken: text.includes(this.cfg.token) };
   }
 
   /** Text of the other side in a form PostgreSQL can keep, without our token if it is echoed. */

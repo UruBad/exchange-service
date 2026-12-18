@@ -1,3 +1,5 @@
+import { POOL_SIZE } from './db/pool.js';
+
 /** Timings and limits of sending, in milliseconds (spec section 5, target-design section 5). */
 export type DeliveryConfig = {
   /** Covers the whole exchange, from the connection to the last byte of the answer. */
@@ -8,6 +10,7 @@ export type DeliveryConfig = {
   retryMaxMs: number;
   /** Attempts in one cycle; the operator's "retry" starts a new cycle. */
   maxAttempts: number;
+  /** Parallel senders, at most one for each connection of the pool. */
   parallel: number;
   /** Pause of a sender that found nothing to do, and of one that failed, usually for the database. */
   pollMs: number;
@@ -28,6 +31,9 @@ export type Config = {
   schedulesEnabled: boolean;
   webDir: string | null;
 };
+
+/** Time to record the outcome after the timeout, before another attempt may start. */
+const LEASE_MARGIN_MS = 5_000;
 
 export const CONFIG = Symbol('CONFIG');
 
@@ -50,8 +56,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error('EMULATOR_URL is not an HTTP URL');
   }
   const emulatorToken = required('EMULATOR_TOKEN');
-  if (!/^[\x21-\x7e]+$/.test(emulatorToken)) {
-    throw new Error('EMULATOR_TOKEN must be printable ASCII without spaces');
+  // JSON escapes a quote and a backslash, so an echoed token would not be recognised in an answer
+  if (!/^[\x21-\x7e]+$/.test(emulatorToken) || /["\\]/.test(emulatorToken)) {
+    throw new Error('EMULATOR_TOKEN must be printable ASCII without spaces, quotes or backslashes');
   }
   const delivery: DeliveryConfig = {
     sendTimeoutMs: integer('SEND_TIMEOUT_MS', 10_000),
@@ -59,13 +66,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     retryBaseMs: integer('RETRY_BASE_MS', 5_000),
     retryMaxMs: integer('RETRY_MAX_MS', 600_000),
     maxAttempts: integer('MAX_ATTEMPTS', 10, 1000),
-    parallel: integer('WORKER_PARALLEL', 10, 100),
+    parallel: integer('WORKER_PARALLEL', POOL_SIZE, POOL_SIZE),
     pollMs: integer('WORKER_POLL_MS', 500),
     errorPauseMs: integer('DB_RETRY_PAUSE_MS', 2_000),
   };
-  if (delivery.sendTimeoutMs >= delivery.leaseMs) {
-    // otherwise a second attempt could start while the first still waits for its answer
-    throw new Error('SEND_TIMEOUT_MS must be less than LEASE_MS');
+  // Otherwise a second attempt could start while the first still waits for its answer or records it.
+  // A lease shorter than 10 s is only for tests: half of it is enough there.
+  const margin = Math.min(LEASE_MARGIN_MS, delivery.leaseMs / 2);
+  if (delivery.sendTimeoutMs > delivery.leaseMs - margin) {
+    throw new Error(`SEND_TIMEOUT_MS must be at least ${margin} ms less than LEASE_MS`);
   }
   return {
     host: env.HOST ?? '127.0.0.1',

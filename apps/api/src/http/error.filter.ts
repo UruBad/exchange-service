@@ -2,7 +2,14 @@ import { type ArgumentsHost, Catch, type ExceptionFilter, HttpException } from '
 
 type Res = { status(code: number): Res; json(body: unknown): void; headersSent?: boolean };
 
-const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND']);
+const NETWORK_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+]);
 const SQLSTATES = new Set(['57P01', '57P02', '57P03', '53300']);
 // pg reports its own timeouts and dropped connections by message only.
 const MESSAGES = [
