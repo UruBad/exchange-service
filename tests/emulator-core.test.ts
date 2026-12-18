@@ -338,7 +338,7 @@ describe('исполнение не больше одного раза', () => {
     const op = operation();
     await stack.killEmulator();
     try {
-      await stack.startEmulator({ EXECUTION_DELAY_MS: '3000' });
+      await stack.startEmulator({ EXECUTION_DELAY_MS: '5000' });
       expect((await post(op)).status).toBe(202);
       await stack.killEmulator();
       // the process is dead; the database shows that the kill landed before the execution
@@ -352,13 +352,62 @@ describe('исполнение не больше одного раза', () => {
     } finally {
       await stack.startEmulator();
     }
+    // the new process is live before the due time, so it could have executed too early
+    const { rows: live } = await stack.emulatorDb.query(
+      'SELECT run_after > now() AS early FROM operations WHERE operation_id = $1',
+      [op.operation_id],
+    );
+    expect(live[0]).toEqual({ early: true });
     const done = await waitFinal(op.operation_id);
     expect(done).toMatchObject({ status: 'succeeded', version: 3 });
-    const done1 = await executions(op.reference);
-    expect(done1).toHaveLength(1);
+    const executed = await executions(op.reference);
+    expect(executed).toHaveLength(1);
     // the stored due time was kept, not restarted or skipped
     const due = (await row(op.operation_id)).run_after as Date;
-    expect(Date.parse(done1[0]?.executed_at as string)).toBeGreaterThanOrEqual(due.getTime());
+    expect(Date.parse(executed[0]?.executed_at as string)).toBeGreaterThanOrEqual(due.getTime());
+  });
+
+  test('БД пропала внутри транзакции исполнения: процесс тот же, одно исполнение', async () => {
+    const op = operation();
+    await stack.killEmulator();
+    await stack.startEmulator({ EXECUTION_DELAY_MS: '2000' });
+    const { pid } = stack.emulatorProcess();
+    const tx = await stack.emulatorDb.connect();
+    tx.on('error', () => {}); // this connection is lost on purpose as well
+    try {
+      expect((await post(op)).status).toBe(202);
+      await waitFor('running', async () => (await row(op.operation_id)).status === 'running');
+      await tx.query('BEGIN');
+      const { rows } = await tx.query(
+        'SELECT status FROM operations WHERE operation_id = $1 FOR UPDATE',
+        [op.operation_id],
+      );
+      expect(rows[0]).toEqual({ status: 'running' });
+      // the executor is inside its transaction and waits for the row
+      await waitFor('executor blocked', async () => {
+        const { rows: blocked } = await stack.emulatorDb.query(
+          `SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+           AND wait_event_type = 'Lock' AND query LIKE '%FROM operations%FOR UPDATE'`,
+        );
+        return blocked.length === 1;
+      });
+      await stack.stopDb('emulator');
+      await stack.startDb('emulator');
+      expect(stack.emulatorProcess()).toMatchObject({ pid, alive: true });
+
+      await waitFinal(op.operation_id);
+      await waitFor('both events delivered', async () => {
+        const events = await outgoing(op.operation_id);
+        return events.length === 2 && events.every((e) => e.status === 'delivered');
+      });
+      expect(await executions(op.reference)).toHaveLength(1);
+      expect(stack.emulatorProcess()).toMatchObject({ pid, alive: true });
+    } finally {
+      tx.release(true);
+      await stack.startDb('emulator');
+      await stack.killEmulator();
+      await stack.startEmulator();
+    }
   });
 });
 
@@ -449,6 +498,70 @@ describe('обратный вызов', () => {
     const ok = receiver.eventsOf(op.operation_id).filter((e) => e.answered === 200);
     expect(ok.map((e) => e.json.version)).toEqual([2, 3]);
     expect(ok[0]?.json.event_id).toBe(before[0]?.id);
+  });
+
+  test('SIGKILL после приёма события, но до записи об этом: то же событие приходит снова', async () => {
+    const op = operation();
+    receiver.answer(op.operation_id, () => 'hang');
+    await stack.killEmulator();
+    try {
+      await stack.startEmulator({ CALLBACK_TIMEOUT_MS: '5000' });
+      await post(op);
+      await waitFor('event received', async () => receiver.eventsOf(op.operation_id).length > 0);
+      await stack.killEmulator();
+      // received once, and the dead sender has recorded no outcome
+      expect(receiver.eventsOf(op.operation_id)).toHaveLength(1);
+      expect((await outgoing(op.operation_id))[0]).toMatchObject({
+        version: 2,
+        status: 'pending',
+        attempts: 1,
+      });
+    } finally {
+      receiver.answer(op.operation_id, () => 200);
+      await stack.killEmulator();
+      await stack.startEmulator();
+    }
+    await waitDelivered(op.operation_id);
+    const events = receiver.eventsOf(op.operation_id);
+    expect(events.map((e) => e.json.version)).toEqual([2, 2, 3]);
+    expect(events[1]?.json.event_id).toBe(events[0]?.json.event_id);
+    expect(events[1]?.raw.equals(events[0]?.raw as Buffer)).toBe(true);
+  });
+
+  test('зависший получатель одной операции не задерживает события другой', async () => {
+    const stuck = operation();
+    const other = operation();
+    receiver.answer(stuck.operation_id, () => 'hang');
+    await stack.killEmulator();
+    try {
+      await stack.startEmulator({ CALLBACK_TIMEOUT_MS: '30000' });
+      await post(stuck);
+      await waitFor('hanging', async () => receiver.eventsOf(stuck.operation_id).length > 0);
+      await post(other);
+      await waitDelivered(other.operation_id);
+      // the first attempt of the stuck operation was still waiting for its answer
+      expect(receiver.eventsOf(stuck.operation_id)).toHaveLength(1);
+      expect((await outgoing(stuck.operation_id))[0]).toMatchObject({
+        status: 'pending',
+        attempts: 1,
+      });
+    } finally {
+      receiver.answer(stuck.operation_id, () => 200);
+      await stack.killEmulator();
+      await stack.startEmulator();
+    }
+  });
+
+  test('падение на последней попытке: событие недоставлено, его ID есть в журнале', async () => {
+    const id = randomUUID();
+    await stack.emulatorDb.query(
+      `INSERT INTO outgoing_events (id, operation_id, version, body, attempts)
+       VALUES ($1, 'crashed', 2, '{}', 20)`,
+      [id],
+    );
+    await waitFor('undelivered', async () => (await outgoing('crashed'))[0]?.status !== 'pending');
+    expect((await outgoing('crashed'))[0]).toMatchObject({ status: 'undelivered', attempts: 20 });
+    await waitFor('log line', async () => stack.emulatorProcess().output.includes(id), 3000);
   });
 
   test('получатель недоступен по сети: попытки продолжаются', async () => {

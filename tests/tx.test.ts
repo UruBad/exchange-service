@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { resolve } from 'node:path';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { withTx } from '../apps/api/src/db/tx.js';
@@ -55,4 +57,33 @@ describe('withTx', () => {
     const { rows } = await stack.appOwnerDb.query('SELECT id FROM tx_probe ORDER BY id');
     expect(rows.map((r) => r.id)).toEqual([10]);
   });
+
+  test.each(['running', 'idle'])(
+    'соединение оборвано внутри транзакции (%s): ошибка вызова, процесс жив, следующая работает',
+    async (mode) => {
+      const child = spawn(
+        process.execPath,
+        ['--import', 'tsx', resolve(import.meta.dirname, 'support/tx-terminate-child.ts'), mode],
+        {
+          env: {
+            ...process.env,
+            DATABASE_URL: stack.appOwnerDb.options.connectionString as string,
+          },
+        },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (b) => {
+        stdout += b;
+      });
+      child.stderr.on('data', (b) => {
+        stderr += b;
+      });
+      const code = await new Promise((ok) => child.once('close', ok));
+      expect(code, stderr).toBe(0);
+      expect(JSON.parse(stdout)).toEqual({ rejected: true, nextWorks: true });
+      const { rows } = await stack.appOwnerDb.query('SELECT 1 FROM tx_probe WHERE id = 99');
+      expect(rows).toEqual([]);
+    },
+  );
 });

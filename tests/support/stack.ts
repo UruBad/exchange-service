@@ -27,6 +27,8 @@ export type Stack = {
   emulatorUrl: string;
   workerUrl: string | null;
   spawnWorker(): Promise<Proc>;
+  /** The main emulator process: its id, whether it still runs, and what it has logged. */
+  emulatorProcess(): { pid: number | undefined; alive: boolean; output: string };
   killEmulator(): Promise<void>;
   /** `env` overrides the emulator settings of this start only. */
   startEmulator(env?: Record<string, string>): Promise<void>;
@@ -231,6 +233,13 @@ export async function startStack(
         await waitLive(url, c);
         spawnedWorkers.push({ url });
         return { pid: c.proc.pid as number, kill: (signal) => c.kill(signal) };
+      },
+      emulatorProcess() {
+        return {
+          pid: emuChild?.proc.pid,
+          alive: emuChild?.alive ?? false,
+          output: emuChild?.output.join('') ?? '',
+        };
       },
       async killEmulator() {
         if (emuChild) await emuChild.kill('SIGKILL');

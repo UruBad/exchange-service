@@ -74,12 +74,14 @@ export class EventSender implements OnApplicationBootstrap, BeforeApplicationShu
 
   /** A process killed during the last attempt leaves a pending event with no attempts left. */
   private async giveUpInterrupted(): Promise<boolean> {
-    const { rowCount } = await this.db.query(
+    const { rows } = await this.db.query<Pick<EventRow, 'id' | 'operation_id'>>(
       `UPDATE outgoing_events SET status = 'undelivered'
-       WHERE status = 'pending' AND attempts >= $1 AND next_attempt_at <= now()`,
+       WHERE status = 'pending' AND attempts >= $1 AND next_attempt_at <= now()
+       RETURNING id, operation_id`,
       [MAX_ATTEMPTS],
     );
-    return (rowCount ?? 0) > 0;
+    for (const event of rows) logUndelivered(event, 'interrupted during the last attempt');
+    return rows.length > 0;
   }
 
   /** Returns null when the receiver confirmed the event, otherwise what went wrong. */
@@ -124,11 +126,10 @@ export class EventSender implements OnApplicationBootstrap, BeforeApplicationShu
        WHERE id = $1 AND attempts = $2 AND status = 'pending'`,
       [event.id, event.attempts, last ? 'undelivered' : 'pending', pause],
     );
-    if (last) {
-      logError('event undelivered', problem, {
-        event_id: event.id,
-        operation_id: event.operation_id,
-      });
-    }
+    if (last) logUndelivered(event, problem);
   }
+}
+
+function logUndelivered(event: Pick<EventRow, 'id' | 'operation_id'>, reason: string) {
+  logError('event undelivered', reason, { event_id: event.id, operation_id: event.operation_id });
 }
