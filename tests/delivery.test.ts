@@ -349,7 +349,9 @@ describe('отказ без повтора', () => {
     const op = await operation(id);
     expect(op).toMatchObject({ delivery, execution: 'unconfirmed', row_version: '2' });
     expect(op.delivery_reason).toMatch(/[а-я]/);
+    const opened = { action: 'discrepancy_opened', after: { kind: 'content_mismatch' } };
     expect(await history(id)).toMatchObject([
+      ...(code === '409' ? [opened] : []),
       {
         action: 'delivery_changed',
         actor_name: 'worker',

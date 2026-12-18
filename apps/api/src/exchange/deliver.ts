@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { DeliveryConfig } from '../config.js';
 import { withTx } from '../db/tx.js';
 import { applyFact } from './apply-fact.js';
+import { recordIdConflict } from './apply-state.js';
 import { type Actor, writeAudit } from './audit.js';
 import { nextDelayMs } from './backoff.js';
 import type { ExternalClient, OutgoingOperation, SendOutcome, Trace } from './external-client.js';
@@ -169,6 +170,10 @@ async function settle(deps: DeliverDeps, claim: Claim, outcome: SendOutcome, tra
       // a fact is true whoever holds the lease
       await applyFact(tx, op, outcome.fact, { source: 'send_response', actor: WORKER });
       return;
+    }
+    if (outcome.kind === 'id_conflict') {
+      // also true whoever holds the lease, and an accepted operation must learn it too
+      await recordIdConflict(tx, op, { source: 'send_response', actor: WORKER });
     }
 
     const { rows } = await tx.query<{ attempts_in_cycle: number; lease_token: string | null }>(

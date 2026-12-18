@@ -23,7 +23,7 @@ import {
   parseReasoned,
   parseRelease,
 } from './input.js';
-import { getCard, listOperations } from './operations.js';
+import { getCard, getMessage, listOperations } from './operations.js';
 import { listQueue } from './queue.js';
 
 const missing = () => new NotFoundException({ code: 'NOT_FOUND', message: 'Запись не найдена' });
@@ -100,6 +100,13 @@ export class OperatorController {
     @Body() body: unknown,
   ) {
     return this.actions.closeDiscrepancy(user.id, id, parseReasoned(body));
+  }
+
+  @Get('inbox/:id')
+  async message(@Param('id', ID) id: string) {
+    const message = await getMessage(this.pool, id);
+    if (!message) throw missing();
+    return message;
   }
 
   @Post('inbox/:id/close')

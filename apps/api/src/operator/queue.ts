@@ -20,10 +20,11 @@ type Row = {
   external_id: string | null;
   kind: DiscrepancyKind | null;
   outcome: string | null;
-  code: string | null;
   open_discrepancies: string[];
   /** The other side has answered "no such operation" since the event of this row. */
   not_found: boolean;
+  /** It has another order under our id, so no fact about the operation is ever applied. */
+  foreign_content: boolean;
   /** The signs of the operation; null if it is not ours. */
   delivery: Delivery | null;
   execution: Execution;
@@ -51,6 +52,8 @@ const ABOUT_OPERATION = (since: string) => `${OPEN_DISCREPANCIES_SQL} AS open_di
           AND l.at > GREATEST(${since},
             (SELECT max(COALESCE(a.finished_at, a.started_at)) FROM delivery_attempts a
              WHERE a.operation_id = o.id))) AS not_found,
+  EXISTS (SELECT FROM discrepancies x
+          WHERE x.operation_id = o.id AND x.kind = 'content_mismatch') AS foreign_content,
   o.delivery, o.execution, o.control`;
 
 /** Every part is read by its own partial index, oldest first, and gives at most one page. */
@@ -60,10 +63,10 @@ const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
     id: 'o.id',
     sql: `SELECT 'operation' AS type, o.id, o.id AS operation_id, o.delivery_changed_at AS since,
                  o.row_version, o.delivery_reason AS reason, NULL AS external_id, NULL AS kind,
-                 a.outcome, a.code,
+                 a.outcome,
                  ${ABOUT_OPERATION('o.delivery_changed_at')}
           FROM operations o
-          LEFT JOIN LATERAL (SELECT outcome, code FROM delivery_attempts
+          LEFT JOIN LATERAL (SELECT outcome FROM delivery_attempts
                              WHERE operation_id = o.id ORDER BY number DESC LIMIT 1) a ON true
           WHERE o.delivery = 'needs_help' AND o.control = 'active'`,
   },
@@ -71,7 +74,7 @@ const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
     time: 'd.opened_at',
     id: 'd.id',
     sql: `SELECT 'discrepancy', d.id, d.operation_id, d.opened_at, d.row_version, NULL,
-                 d.external_operation_id, d.kind, NULL, NULL,
+                 d.external_operation_id, d.kind, NULL,
                  ${ABOUT_OPERATION('d.opened_at')}
           FROM discrepancies d LEFT JOIN operations o ON o.id = d.operation_id
           WHERE d.status = 'open' AND o.control IS DISTINCT FROM 'released'`,
@@ -80,7 +83,7 @@ const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
     time: 'e.received_at',
     id: 'e.id',
     sql: `SELECT 'inbox', e.id, o.id, e.received_at, e.row_version, e.reason, e.operation_id, NULL,
-                 NULL, NULL, ${ABOUT_OPERATION('e.received_at')}
+                 NULL, ${ABOUT_OPERATION('e.received_at')}
           FROM inbox_events e LEFT JOIN operations o ON o.id = ${MESSAGE_OPERATION_SQL}
           WHERE e.disposition = 'quarantined' AND e.closed_at IS NULL`,
   },
@@ -97,7 +100,7 @@ export async function listQueue(
     return `(${sql} ${after} ORDER BY ${time}, ${id} LIMIT $1)`;
   });
   const names = `(type, id, operation_id, since, row_version, reason, external_id, kind, outcome,
-                  code, open_discrepancies, not_found, delivery, execution, control)`;
+                  open_discrepancies, not_found, foreign_content, delivery, execution, control)`;
   const { rows } = await db.query<Row>(
     `SELECT p.*, ${cursorTime('p.since')} AS cursor_at
      FROM (${union.join(' UNION ALL ')}) AS p ${names} ORDER BY p.since, p.id LIMIT $1`,
@@ -125,6 +128,7 @@ function advice(row: Row) {
   const { delivery } = row;
   const known = {
     notFound: row.not_found,
+    foreign: row.foreign_content,
     canRetry: delivery !== null && allowedActions({ ...row, delivery }).includes('retry'),
   };
   if (row.type === 'operation') return operationAdvice(row.reason, row, known);

@@ -11,6 +11,7 @@ export type AuditEvent =
   | 'fact_applied'
   | 'fact_stale'
   | 'fact_conflict'
+  | 'fact_not_ours'
   | 'retry_requested'
   | 'state_requested'
   | 'state_unchanged'
@@ -18,6 +19,7 @@ export type AuditEvent =
   | 'state_query_failed'
   | 'control_released'
   | 'control_returned'
+  | 'discrepancy_opened'
   | 'discrepancy_closed'
   | 'message_closed';
 

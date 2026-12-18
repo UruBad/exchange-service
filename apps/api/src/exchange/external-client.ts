@@ -1,4 +1,4 @@
-import { type Fact, parseFact } from './fact.js';
+import { type ExternalState, type Fact, parseFact, parseState } from './fact.js';
 import { isObject, isText, MAX_BODY_BYTES, parseJson } from './wire.js';
 
 export type OutgoingOperation = {
@@ -16,7 +16,7 @@ export type SendOutcome =
 
 /** What a question about the state of an operation brings; `detail` is for the operator. */
 export type StateOutcome =
-  | { kind: 'fact'; fact: Fact }
+  | { kind: 'state'; state: ExternalState }
   | { kind: 'not_found' | 'unavailable' | 'malformed'; detail: string };
 
 /** What the attempt keeps of the exchange: HTTP status or network error, and the answer's start. */
@@ -82,8 +82,8 @@ export class ExternalClient {
     if (status < 200 || status >= 300) {
       return { kind: 'unavailable', detail: `Внешняя система не сообщила состояние (${status})` };
     }
-    const fact = parseFact(body);
-    if (fact?.operationId === operationId) return { kind: 'fact', fact };
+    const state = parseState(body);
+    if (state?.fact.operationId === operationId) return { kind: 'state', state };
     return { kind: 'malformed', detail: `Ответ внешней системы не разобрать (${status})` };
   }
 

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect } from 'vitest';
 import { type Client, readReply } from './client.js';
-import type { Stack } from './stack.js';
+import { EMULATOR_TOKEN, type Stack } from './stack.js';
 
 export type Ids = { task: string; operation: string };
 export type Mode = { kind: string; enabled: boolean; remaining: number | null; params: object };
@@ -44,6 +44,28 @@ export function exchangeOf(env: () => { stack: Stack; client: Client }) {
     async withholdEvents() {
       await turnOn('reorder_events', 1); // "running" waits for the result
       await turnOn('delay_event', 1, { ms: HOUR }); // and the result waits for an hour
+    },
+    /** Another caller gives the emulator an order of its own, under an id we may know or not. */
+    async postForeign(id: string, over: { reference?: string; payload?: object } = {}) {
+      const reply = await fetch(`${env().stack.emulatorUrl}/operations`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${EMULATOR_TOKEN}`,
+        },
+        body: JSON.stringify({
+          operation_id: id,
+          attempt_id: randomUUID(),
+          reference: 'чужое поручение',
+          payload: {
+            title: 'Другая работа',
+            object_code: 'OBJ-1001',
+            instructions: 'Проверить давление',
+          },
+          ...over,
+        }),
+      });
+      expect(reply.status).toBe(202);
     },
     releaseEvents: (id: string) =>
       emulatorRows(

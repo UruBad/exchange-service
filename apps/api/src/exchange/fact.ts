@@ -1,3 +1,4 @@
+import { isStorable } from '../validation.js';
 import { isId, isObject, isText } from './wire.js';
 
 const STATUSES = ['accepted', 'running', 'succeeded', 'failed'] as const;
@@ -13,6 +14,8 @@ export type Fact = {
   result: Result | null;
   error: Failure | null;
 };
+/** What the external system tells about an operation when it is asked: the fact and the content. */
+export type ExternalState = { fact: Fact; content: { reference: string; payload: object } };
 export type FactSource = 'send_response' | 'callback' | 'state_query' | 'reconciliation';
 export type Disposition = 'applied' | 'stale' | 'duplicate' | 'conflict';
 
@@ -42,4 +45,20 @@ export function parseFact(input: unknown): Fact | null {
     fact.error = { code: error.code, message: error.message };
   } else if (!isAbsent(error)) return null;
   return fact;
+}
+
+/** Without the content nobody can tell whether the outcome belongs to our order, so it is required. */
+export function parseState(input: unknown): ExternalState | null {
+  const fact = parseFact(input);
+  if (!fact || !isObject(input)) return null;
+  const { reference, payload } = input;
+  if (!isText(reference) || !isObject(payload) || !isStorableJson(payload)) return null;
+  return { fact, content: { reference, payload } };
+}
+
+/** `value` comes from JSON. PostgreSQL stores no text with U+0000 in jsonb either. */
+function isStorableJson(value: unknown): boolean {
+  if (typeof value === 'string') return isStorable(value);
+  if (typeof value !== 'object' || value === null) return true;
+  return Object.entries(value).every(([key, inner]) => isStorable(key) && isStorableJson(inner));
 }

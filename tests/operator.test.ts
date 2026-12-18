@@ -5,6 +5,7 @@ import { loadConfig } from '../apps/api/src/config.js';
 import { withTx } from '../apps/api/src/db/tx.js';
 import { deliverOnce } from '../apps/api/src/exchange/deliver.js';
 import {
+  closeBySystem,
   type DiscrepancyKind,
   openDiscrepancy,
   type Side,
@@ -185,13 +186,34 @@ async function callback(operation_id: unknown, version: number, over: Fields = {
     }),
   );
 }
+/** The answer to a state query: the fact and the content of our task. */
+const stateOf = async (id: string, over: Fields = {}) =>
+  JSON.stringify({
+    operation_id: id,
+    version: 2,
+    status: 'running',
+    reference: (await operation(id)).task_id,
+    payload: {
+      title: 'Осмотр узла',
+      object_code: 'OBJ-1001',
+      instructions: 'Проверить давление',
+    },
+    ...over,
+  });
 const SUCCEEDED = { status: 'succeeded', result: DONE };
 
 /** Opens a discrepancy as the system does: under the lock of the operation, if it is ours. */
 async function disagree(id: string, kind: DiscrepancyKind, theirs: Side = { status: 'x' }) {
   await withTx(stack.appDb, async (tx) => {
     await lockOperation(tx, id);
-    await openDiscrepancy(tx, { externalOperationId: id, kind, ours: null, theirs });
+    await openDiscrepancy(tx, {
+      externalOperationId: id,
+      kind,
+      ours: null,
+      theirs,
+      actor: { kind: 'system', name: 'reconciler' },
+      reason: 'открыто проверкой',
+    });
   });
   return discrepancy(id, kind);
 }
@@ -274,6 +296,7 @@ describe('права', () => {
     ['GET', '/api/operator/queue'],
     ['GET', '/api/operator/operations'],
     ['GET', `/api/operator/operations/${ID}`],
+    ['GET', `/api/operator/inbox/${ID}`],
     ...COMMANDS.map((c): [string, string, unknown] => [
       'POST',
       `/api/operator/operations/${ID}/${c}`,
@@ -645,6 +668,15 @@ describe('снять с контроля и вернуть', () => {
     const contradict = (id: string) => () => callback(id, 2);
     const release = (id: string, seen: string[]) => () =>
       send(olga, id, 'release', 1, 'подождём', seen);
+    /** When and by whom the history says it was opened. */
+    const opening = async (id: string): Promise<Date> => {
+      const [record] = await sql(
+        `SELECT at FROM audit_log WHERE entity = 'discrepancy' AND entity_id = $1
+           AND action = 'discrepancy_opened' ORDER BY id DESC LIMIT 1`,
+        [id],
+      );
+      return record.at;
+    };
     const inQueue = async (id: string) => (await queued(id)).map((i) => i.id).sort();
 
     /** Refused with the fresh card; nothing is changed or recorded about the operation. */
@@ -670,7 +702,7 @@ describe('снять с контроля и вернуть', () => {
 
       const found = await discrepancy(id, 'contradiction');
       const reply = await release(id, shown.open_discrepancies)();
-      await refused(reply, id, 'Система', found.opened_at);
+      await refused(reply, id, 'Внешняя система', await opening(found.id));
       expect(await inQueue(id)).toEqual([overdue.id, found.id].sort());
 
       const fresh = body<{ current: Card }>(reply).current.open_discrepancies;
@@ -699,9 +731,9 @@ describe('снять с контроля и вернуть', () => {
       const found = await disagree(id, 'missing_externally');
       // closed and opened again: the record of the closing does not tell who opened it
       await write(found.id, 'callback', `now() - interval '1 hour'`);
-      await refused(await release(id, [])(), id, 'Система', found.opened_at);
-      const at = await write(found.id, 'reconciler', 'clock_timestamp()');
-      await refused(await release(id, [randomUUID()])(), id, 'Сверка', at);
+      await refused(await release(id, [])(), id, 'Сверка', await opening(found.id));
+      const at = await write(found.id, 'worker', 'clock_timestamp()');
+      await refused(await release(id, [randomUUID()])(), id, 'Система отправки', at);
       expect((await queued(id)).map((i) => i.open_discrepancies)).toEqual([[found.id], [found.id]]);
     });
 
@@ -728,7 +760,7 @@ describe('снять с контроля и вернуть', () => {
         );
         const found = await discrepancy(id, 'contradiction');
         if (first === 'callback')
-          await refused(replies[1] as Reply, id, 'Система', found.opened_at);
+          await refused(replies[1] as Reply, id, 'Внешняя система', await opening(found.id));
         expect(found.status).toBe('open');
         // released before it opened: the system has returned the operation
         expect((await operation(id)).control).toBe('active');
@@ -924,9 +956,7 @@ describe('запросить состояние', () => {
     expect(history.at(-1)?.reason).toMatch(/не наш/i);
   });
 
-  const fact = (id: string, over: Fields = {}) =>
-    JSON.stringify({ operation_id: id, version: 2, status: 'running', ...over });
-  test.each<[string, (call: Call, id: string) => void, RegExp]>([
+  test.each<[string, (call: Call, id: string) => void | Promise<void>, RegExp]>([
     ['503', (call) => call.answer(503, ''), /503/],
     ['429', (call) => call.answer(429, ''), /429/],
     ['401', (call) => call.answer(401, '{}'), /401/],
@@ -934,13 +964,21 @@ describe('запросить состояние', () => {
     ['обрыв', (call) => void call.res.destroy(), /Нет связи/],
     ['нет ответа', () => {}, /не ответила/],
     ['не JSON', (call) => call.answer(200, '<html>'), /не разобрать/],
-    ['о другой операции', (call) => call.answer(200, fact(randomUUID())), /не разобрать/],
     [
-      'успех без результата',
-      (call, id) => call.answer(200, fact(id, { status: 'succeeded' })),
+      'о другой операции',
+      async (call, id) => call.answer(200, await stateOf(id, { operation_id: randomUUID() })),
       /не разобрать/,
     ],
-    ['наш токен', (call, id) => call.answer(200, fact(id, { x: EMULATOR_TOKEN })), /токен/],
+    [
+      'успех без результата',
+      async (call, id) => call.answer(200, await stateOf(id, { status: 'succeeded' })),
+      /не разобрать/,
+    ],
+    [
+      'наш токен',
+      async (call, id) => call.answer(200, await stateOf(id, { x: EMULATOR_TOKEN })),
+      /токен/,
+    ],
   ])('%s: 502, состояние прежнее, причина в истории', async (_name, answer, reason) => {
     const { operation: id } = await create();
     gateway.handle((call) => call.answer(503, ''));
@@ -992,7 +1030,7 @@ describe('запросить состояние', () => {
     expect((await records(id)).actions).toHaveLength(1); // recorded before the request
 
     expect((await send(oleg, id, 'release', 1, 'подождём')).status).toBe(200);
-    call.answer(200, fact(id, { ...SUCCEEDED, version: 3 }));
+    call.answer(200, await stateOf(id, { ...SUCCEEDED, version: 3 }));
     expect(outcome(await pending)).toEqual([200, 'applied']);
     expect(await operation(id)).toMatchObject({ execution: 'succeeded', control: 'released' });
   });
@@ -1205,6 +1243,7 @@ describe('закрыть расхождение или сообщение', () =
       { command: 'close', name: OLGA, reason: 'позвонили', version_before: 1 },
     ]);
     expect(history).toMatchObject([
+      { action: 'discrepancy_opened', reason: 'открыто проверкой', after: { status: 'open' } },
       {
         action: 'discrepancy_closed',
         name: OLGA,
@@ -1256,7 +1295,10 @@ describe('закрыть расхождение или сообщение', () =
       close_reason: 'разобрано',
       row_version: 2,
     });
-    expect((await records(mine.id)).history).toMatchObject([{ name: OLGA }]);
+    expect((await records(mine.id)).history).toMatchObject([
+      { action: 'discrepancy_opened' },
+      { name: OLGA },
+    ]);
 
     const two = await seed({ delivery: 'accepted' });
     const theirs = await disagree(two, 'result_overdue');
@@ -1271,9 +1313,92 @@ describe('закрыть расхождение или сообщение', () =
     });
     const { actions, history } = await records(theirs.id);
     expect(actions).toEqual([]);
-    expect(history).toMatchObject([{ action: 'discrepancy_closed', name: null }]);
+    expect(history).toMatchObject([
+      { action: 'discrepancy_opened' },
+      { action: 'discrepancy_closed', name: null },
+    ]);
 
     for (const id of [one, two]) expect((await operation(id)).execution).toBe('succeeded');
+  });
+
+  test('открыто снова после закрытия: опоздавший узнаёт, кто открыл, а не кто закрыл', async () => {
+    const id = await seed({ delivery: 'accepted' });
+    const open = await disagree(id, 'missing_externally');
+    await withTx(stack.appDb, async (tx) => {
+      await lockOperation(tx, id);
+      await closeBySystem(tx, {
+        operationId: id,
+        kind: 'missing_externally',
+        actor: { kind: 'system', name: 'callback' },
+        source: 'callback',
+        reason: 'нашлась',
+      });
+    });
+    await disagree(id, 'missing_externally');
+    const late = await close(olga, 'discrepancies', open.id, 1);
+    expect(code(late)).toEqual([409, 'STALE']);
+    expect(body(late)).toMatchObject({ changed_by: 'Сверка', current: { status: 'open' } });
+    const { history } = await records(open.id);
+    expect(history.map((h) => [h.action, h.before?.status, h.after.status])).toEqual([
+      ['discrepancy_opened', undefined, 'open'],
+      ['discrepancy_closed', 'open', 'closed'],
+      ['discrepancy_opened', 'closed', 'open'],
+    ]);
+  });
+
+  describe('прочитать сообщение', () => {
+    const read = (id: string) => olga.get(`/api/operator/inbox/${id}`);
+    const store = async (raw: Buffer, disposition = 'quarantined') =>
+      (
+        await sql(
+          `INSERT INTO inbox_events (event_id, raw_body, disposition, reason)
+           VALUES ($1, $2, $3, 'причина') RETURNING id`,
+          [randomUUID(), raw, disposition],
+        )
+      )[0].id as string;
+
+    test('тело целиком, причина, время и версия; после закрытия тоже', async () => {
+      const operation_id = randomUUID();
+      const event_id = randomUUID();
+      const note = 'я'.repeat(20_000);
+      await callback(operation_id, 1, { event_id, status: 'непонятно', note });
+      const stored = (await message(event_id)) as Fields & { id: string; received_at: Date };
+      const reply = await read(stored.id);
+      expect(reply.status).toBe(200);
+      const shown = body(reply);
+      expect(shown).toEqual({
+        id: stored.id,
+        event_id,
+        operation_id,
+        disposition: 'quarantined',
+        reason: 'Состояние операции в сообщении не разобрать',
+        received_at: stored.received_at.toISOString(),
+        body: expect.any(String),
+        body_bytes: (stored.raw_body as Buffer).length,
+        closed_at: null,
+        closed_by: null,
+        close_reason: null,
+        row_version: 1,
+      });
+      expect(JSON.parse(shown.body as string)).toMatchObject({ event_id, note });
+
+      await close(olga, 'inbox', stored.id, shown.row_version as number);
+      expect(body(await read(stored.id))).toMatchObject({ closed_by: OLGA, row_version: 2 });
+    });
+
+    test('не UTF-8 и U+0000 показаны безопасно; длинное тело обрезано, размер назван', async () => {
+      const odd = Buffer.from([0x41, 0xff, 0x00, 0xd0, 0x42]);
+      expect(body(await read(await store(odd)))).toMatchObject({ body: 'A\uFFFD\0\uFFFDB' });
+      const long = body(await read(await store(Buffer.alloc(64 * 1024 + 10, 'a'))));
+      expect(long).toMatchObject({ body: 'a'.repeat(64 * 1024), body_bytes: 64 * 1024 + 10 });
+    });
+
+    test('не карантин: 404', async () => {
+      expect(code(await read(await store(Buffer.from('{}'), 'applied')))).toEqual([
+        404,
+        'NOT_FOUND',
+      ]);
+    });
   });
 
   test('сообщение в карантине: закрыто один раз; применённое закрыть нельзя', async () => {
@@ -1474,32 +1599,27 @@ describe('очередь проблем', () => {
     });
 
     test('состояние запрошено, операции там нет: повторить с тем же ID, а не спрашивать снова', async () => {
-      for (const [status, text] of [
-        [200, '{'],
-        [409, '{}'],
-      ] as const) {
-        const { operation: id } = await create();
-        gateway.handle((call) => call.answer(status, text));
-        await deliver(1);
-        const event = await quarantine(id);
-        expect(await advice(id)).not.toMatch(REPEAT);
-        gateway.reset();
-        expect(body(await act(olga, id, 'query-state')).outcome).toBe('not_found');
-        const items = await queued(id);
-        expect(items.map((i) => i.id)).toEqual([id, event.id]);
-        for (const { recommended_action } of items) {
-          expect(recommended_action).toMatch(REPEAT);
-          expect(recommended_action).toMatch(/тем же ID/);
-          expect(recommended_action).not.toMatch(/запросите/i);
-        }
+      const { operation: id } = await create();
+      gateway.handle((call) => call.answer(200, '{'));
+      await deliver(1);
+      const event = await quarantine(id);
+      expect(await advice(id)).not.toMatch(REPEAT);
+      gateway.reset();
+      expect(body(await act(olga, id, 'query-state')).outcome).toBe('not_found');
+      const items = await queued(id);
+      expect(items.map((i) => i.id)).toEqual([id, event.id]);
+      for (const { recommended_action } of items) {
+        expect(recommended_action).toMatch(REPEAT);
+        expect(recommended_action).toMatch(/тем же ID/);
+        expect(recommended_action).not.toMatch(/запросите/i);
+      }
 
-        // sent again and unreadable again: the old answer says nothing about this attempt
-        await act(olga, id, 'retry');
-        gateway.handle((call) => call.answer(200, '{'));
-        await deliver(1);
-        for (const { recommended_action } of await queued(id)) {
-          expect(recommended_action).toMatch(/запросите состояние/i);
-        }
+      // sent again and unreadable again: the old answer says nothing about this attempt
+      await act(olga, id, 'retry');
+      gateway.handle((call) => call.answer(200, '{'));
+      await deliver(1);
+      for (const { recommended_action } of await queued(id)) {
+        expect(recommended_action).toMatch(/запросите состояние/i);
       }
     });
 
@@ -1689,8 +1809,15 @@ test('T-14: каждая смена признака и каждое дейст�
     );
     await ok(close(olga, 'discrepancies', open.id));
     await disagree(refused, 'result_overdue');
-    gateway.handle((call) =>
-      call.answer(200, JSON.stringify({ operation_id: refused, version: 2, ...SUCCEEDED })),
+    const payload = { title: 'Осмотр узла', object_code: 'OBJ-0000' };
+    gateway.handle(async (call) =>
+      call.answer(
+        200,
+        await stateOf(refused, {
+          ...SUCCEEDED,
+          payload: { ...payload, instructions: 'Проверить давление' },
+        }),
+      ),
     );
     await ok(act(oleg, refused, 'query-state')); // the result, which closes "overdue"
     await ok(close(olga, 'inbox', (await quarantine(refused)).id));

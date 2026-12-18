@@ -3,6 +3,7 @@ import { withTx } from '../db/tx.js';
 import type { DiscrepancyKind } from '../exchange/discrepancies.js';
 import type { Failure, Result } from '../exchange/fact.js';
 import type { Control, Delivery, Execution } from '../exchange/lock.js';
+import { MAX_BODY_BYTES } from '../exchange/wire.js';
 import { cursorTime, toPage } from '../tasks/input.js';
 import { discrepancyReason } from './advice.js';
 import { allowedActions } from './allowed.js';
@@ -166,11 +167,21 @@ export async function readDiscrepancies(
   }));
 }
 
-/** Incoming messages with the start of their body, which is only ever shown as text. */
+/** One quarantined message with its body, for a person to read before closing it, or null. */
+export async function getMessage(pool: Pool, id: string) {
+  const [message] = await readMessages(pool, 'e.id = $1', id, MAX_BODY_BYTES);
+  return message?.disposition === 'quarantined' ? message : null;
+}
+
+/**
+ * Incoming messages with the start of their body, which is only ever shown as text: bytes that
+ * are not UTF-8 become U+FFFD.
+ */
 export async function readMessages(
-  tx: PoolClient,
+  tx: Pool | PoolClient,
   where: 'e.operation_id = $1::text' | 'e.id = $1',
   id: string,
+  bodyBytes = BODY_EXCERPT,
 ) {
   const { rows } = await tx.query<{
     id: string;
@@ -180,17 +191,18 @@ export async function readMessages(
     reason: string | null;
     received_at: Date;
     body: Buffer;
+    body_bytes: number;
     closed_at: Date | null;
     closed_by: string | null;
     close_reason: string | null;
     row_version: number;
   }>(
     `SELECT e.id, e.event_id, e.operation_id, e.disposition, e.reason, e.received_at,
-            substring(e.raw_body FOR ${BODY_EXCERPT}) AS body, e.closed_at, u.name AS closed_by,
+            substring(e.raw_body FOR $2) AS body, length(e.raw_body) AS body_bytes, e.closed_at, u.name AS closed_by,
             e.close_reason, e.row_version::int AS row_version
      FROM inbox_events e LEFT JOIN users u ON u.id = e.closed_by
      WHERE ${where} ORDER BY e.received_at, e.id`,
-    [id],
+    [id, bodyBytes],
   );
   return rows.map((row) => ({ ...row, body: row.body.toString('utf8') }));
 }

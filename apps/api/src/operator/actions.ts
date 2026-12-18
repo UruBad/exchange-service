@@ -10,7 +10,7 @@ import type { Pool, PoolClient } from 'pg';
 import { CONFIG, type Config } from '../config.js';
 import { DB_POOL } from '../db/health.js';
 import { withTx } from '../db/tx.js';
-import { applyFact } from '../exchange/apply-fact.js';
+import { applyState } from '../exchange/apply-state.js';
 import { type AuditEvent, type AuditRecord, writeAudit } from '../exchange/audit.js';
 import { ExternalClient } from '../exchange/external-client.js';
 import type { Disposition } from '../exchange/fact.js';
@@ -290,11 +290,11 @@ export class OperatorActions {
       const op = await lockOperation(tx, id);
       if (!op) throw notFound('Операция не найдена');
       let outcome: StateAnswer['outcome'] | 'failed';
-      if (answer.kind === 'fact') {
-        outcome = await applyFact(tx, op, answer.fact, { source: 'state_query', actor });
+      if (answer.kind === 'state') {
+        outcome = await applyState(tx, op, answer.state, { source: 'state_query', actor });
         if (outcome === 'duplicate') {
           // applyFact leaves no record of a repeat; without one this looks like a lost answer
-          const { version } = answer.fact;
+          const { version } = answer.state.fact;
           await writeAudit(tx, {
             actor,
             entity: 'operation',
@@ -323,7 +323,7 @@ export class OperatorActions {
     if (outcome !== 'failed') return { outcome, current };
     throw new BadGatewayException({
       code: 'STATE_UNAVAILABLE',
-      message: answer.kind === 'fact' ? '' : answer.detail,
+      message: answer.kind === 'state' ? '' : answer.detail,
       current,
     });
   }

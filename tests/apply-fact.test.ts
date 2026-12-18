@@ -44,6 +44,8 @@ const ACTOR: Record<FactSource, Actor> = {
   reconciliation: { kind: 'system', name: 'reconciler' },
 };
 
+const OPENED = { actor: ACTOR.reconciliation, reason: 'открыто проверкой' };
+
 const factOf = (operationId: string, version: number, content: Content): Fact => ({
   operationId,
   version,
@@ -163,7 +165,17 @@ describe('доставка: любой корректный факт означ�
       ours: { delivery: 'rejected', delivery_reason: 'нет объекта' },
       theirs: { status: 'running', version: 2 },
     });
-    const [record] = await history(id);
+    const [opened, record] = await history(id);
+    expect(opened).toMatchObject({
+      action: 'discrepancy_opened',
+      entity: 'discrepancy',
+      entity_id: found[0].id,
+      actor_name: 'callback',
+      source: 'callback',
+      before: null,
+      after: { kind: 'contradiction', status: 'open' },
+    });
+    expect(opened.reason).toMatch(/отклонила операцию, а теперь сообщает.*выполняется/);
     expect(record).toMatchObject({ action: 'fact_applied', before: { delivery: 'rejected' } });
     expect(record.reason).toContain('отклонила');
   });
@@ -177,7 +189,7 @@ describe('доставка: любой корректный факт означ�
       control: 'active',
       row_version: 2,
     });
-    const [applied, returned] = await history(id);
+    const [, applied, returned] = await history(id);
     expect(applied).toMatchObject({ action: 'fact_applied', after: { control: 'released' } });
     expect(returned).toMatchObject({ action: 'control_returned', after: { control: 'active' } });
   });
@@ -349,7 +361,8 @@ describe('контроль', () => {
     await apply(id, 3, SUCCEEDED);
     await stack.appOwnerDb.query(`UPDATE operations SET control = 'released' WHERE id = $1`, [id]);
     await apply(id, 4, FAILED, 'state_query', { kind: 'user', id: operatorId });
-    const [, conflict, returned] = await history(id);
+    const [, opened, conflict, returned] = await history(id);
+    expect(opened).toMatchObject({ actor_kind: 'user', actor_id: operatorId });
     expect(conflict).toMatchObject({ actor_kind: 'user', actor_id: operatorId });
     expect(returned).toMatchObject({
       action: 'control_returned',
@@ -362,7 +375,13 @@ describe('контроль', () => {
 describe('расхождения, которые закрывает система', () => {
   const ensureOpen = (id: string, kind: 'result_overdue' | 'missing_externally') =>
     withTx(stack.appDb, (tx) =>
-      openDiscrepancy(tx, { externalOperationId: id, kind, ours: { a: 1 }, theirs: null }),
+      openDiscrepancy(tx, {
+        externalOperationId: id,
+        kind,
+        ours: { a: 1 },
+        theirs: null,
+        ...OPENED,
+      }),
     );
   const statusOf = async (id: string) => (await discrepancies(id))[0]?.status;
 
@@ -398,7 +417,11 @@ describe('расхождения, которые закрывает систем
     await ensureOpen(done, 'result_overdue');
     expect(await apply(done, 3, SUCCEEDED)).toBe('duplicate');
     expect(await statusOf(done)).toBe('closed');
-    expect(await actions(done)).toEqual(['fact_applied', 'discrepancy_closed']);
+    expect(await actions(done)).toEqual([
+      'fact_applied',
+      'discrepancy_opened',
+      'discrepancy_closed',
+    ]);
   });
 
   test.each<[FactSource, string]>([
@@ -431,7 +454,7 @@ describe('расхождения, которые закрывает систем
     );
     expect(await discrepancies(id)).toMatchObject([{ closed_by_kind: 'user', row_version: 1 }]);
     expect(await statusOf(other)).toBe('open');
-    expect(await history(id)).toEqual([]);
+    expect(await actions(id)).toEqual(['discrepancy_opened']);
   });
 });
 
@@ -466,6 +489,7 @@ describe('ИНВ-7: история', () => {
         before: final,
         after: final,
       },
+      { action: 'discrepancy_opened', actor_name: 'callback', entity: 'discrepancy' },
       {
         action: 'fact_conflict',
         actor_name: 'callback',
@@ -478,7 +502,8 @@ describe('ИНВ-7: история', () => {
       'Внешняя система сообщила: версия 3, «выполнено», Давление в норме (R-1)',
     );
     expect(records[1].reason).toContain('версия 2, «выполняется»');
-    expect(records[2].reason).toContain('версия 4, «не выполнено», Нет доступа (E1)');
+    expect(records[2].reason).toMatch(/версия 4.*У нас версия 3/);
+    expect(records[3].reason).toContain('версия 4, «не выполнено», Нет доступа (E1)');
   });
 
   test('время записи: когда изменение сделано, а не когда началась транзакция', async () => {
@@ -498,9 +523,10 @@ describe('ИНВ-7: история', () => {
     for (let i = 0; i < 3; i++) {
       expect(await apply(id, 4, FAILED, 'reconciliation')).toBe('conflict');
     }
-    expect(await actions(id)).toEqual(['fact_applied', 'fact_conflict']);
+    const once = ['fact_applied', 'discrepancy_opened', 'fact_conflict'];
+    expect(await actions(id)).toEqual(once);
     await apply(id, 4, FAILED, 'callback');
-    expect(await actions(id)).toEqual(['fact_applied', 'fact_conflict', 'fact_conflict']);
+    expect(await actions(id)).toEqual([...once, 'fact_conflict']);
     expect(await discrepancies(id)).toHaveLength(1);
   });
 });
@@ -596,8 +622,14 @@ describe('порядок, повторы и одновременность', () 
   test('одно расхождение об неизвестной нам операции от двух сразу: открыто один раз', async () => {
     const externalOperationId = `ext-${randomUUID()}`;
     const open = (tx: PoolClient) =>
-      openDiscrepancy(tx, { externalOperationId, kind: 'unknown_to_us', ours: null, theirs: {} });
-    expect(await overlap(open, open)).toEqual(['opened', 'exists']);
+      openDiscrepancy(tx, {
+        externalOperationId,
+        kind: 'unknown_to_us',
+        ours: null,
+        theirs: {},
+        ...OPENED,
+      });
+    expect(await overlap(open, open)).toEqual([expect.any(String), null]);
   });
 });
 
@@ -671,12 +703,14 @@ describe('openDiscrepancy', () => {
     theirs: { version: 4, status: 'failed', error: BROKEN },
   };
   const open = (externalOperationId: string, over: Partial<typeof base> = {}) =>
-    withTx(stack.appDb, (tx) => openDiscrepancy(tx, { externalOperationId, ...base, ...over }));
+    withTx(stack.appDb, (tx) =>
+      openDiscrepancy(tx, { externalOperationId, ...OPENED, ...base, ...over }),
+    );
 
   test('версия и порядок ключей не входят в отпечаток, данные обеих сторон входят', async () => {
     const id = await newOperation();
-    expect(await open(id)).toBe('opened');
-    expect(await open(id)).toBe('exists');
+    expect(await open(id)).toEqual(expect.any(String));
+    expect(await open(id)).toBeNull();
     const same = {
       ours: {
         result: { reference: DONE.reference, summary: DONE.summary },
@@ -685,9 +719,13 @@ describe('openDiscrepancy', () => {
       },
       theirs: { ...base.theirs, version: 10 },
     };
-    expect(await open(id, same)).toBe('exists');
-    expect(await open(id, { ours: { ...base.ours, execution: 'running' } })).toBe('opened');
-    expect(await open(id, { theirs: { ...base.theirs, status: 'running' } })).toBe('opened');
+    expect(await open(id, same)).toBeNull();
+    expect(await open(id, { ours: { ...base.ours, execution: 'running' } })).toEqual(
+      expect.any(String),
+    );
+    expect(await open(id, { theirs: { ...base.theirs, status: 'running' } })).toEqual(
+      expect.any(String),
+    );
     const found = await discrepancies(id);
     expect(found).toHaveLength(3);
     expect(found[0].fingerprint).toMatch(/^[0-9a-f]{64}$/);
@@ -706,18 +744,18 @@ describe('openDiscrepancy', () => {
         reason: 'проверка',
       }),
     );
-    expect(await open(id)).toBe('opened');
+    expect(await open(id)).toEqual(expect.any(String));
     expect(await discrepancies(id)).toMatchObject([
       { status: 'open', closed_at: null, closed_by_kind: null, close_reason: null, row_version: 3 },
     ]);
     await closeByHand(id);
-    expect(await open(id)).toBe('exists');
+    expect(await open(id)).toBeNull();
     expect(await discrepancies(id)).toMatchObject([{ status: 'closed', closed_by: operatorId }]);
   });
 
   test('операция нам неизвестна: запись без operation_id', async () => {
     for (const external of [`ext-${randomUUID()}`, randomUUID()]) {
-      expect(await open(external)).toBe('opened');
+      expect(await open(external)).toEqual(expect.any(String));
       expect(await discrepancies(external)).toMatchObject([{ operation_id: null }]);
     }
   });

@@ -1,11 +1,15 @@
 import type { PoolClient } from 'pg';
 import { type Actor, type AuditEvent, writeAudit } from './audit.js';
 import { canonical } from './canonical.js';
-import { closeBySystem, openDiscrepancy } from './discrepancies.js';
+import {
+  closeBySystem,
+  type DiscrepancyKind,
+  openDiscrepancy,
+  type SystemActor,
+} from './discrepancies.js';
 import type { Disposition, ExternalStatus, Fact, FactSource, Failure, Result } from './fact.js';
 import type { Execution, OperationRow } from './lock.js';
 
-type SystemActor = Extract<Actor, { kind: 'system' }>;
 type Content = { execution: Execution; result: Result | null; error: Failure | null };
 
 const EXECUTION: Record<ExternalStatus, Execution> = {
@@ -47,13 +51,30 @@ function describe(
   return `версия ${version}, «${words}»${outcome}`;
 }
 
-/** The tables of spec section 4: versions first, then content. */
-function decide(op: OperationRow, version: number, theirs: Content): Disposition {
+/** The tables of spec section 4: versions first, then content. `foreign`: about another order. */
+function decide(op: OperationRow, version: number, theirs: Content, foreign: boolean): Disposition {
+  if (foreign) return 'conflict';
   if (version < op.external_version) return 'stale';
   if (version > op.external_version && !isFinal(op.execution)) return 'applied';
   const ours: Content = { execution: op.execution, result: op.result, error: op.error };
   return canonical(ours) === canonical(theirs) ? 'duplicate' : 'conflict';
 }
+
+/** The kinds of discrepancies this operation has, with those that are open. */
+async function knownDiscrepancies(tx: PoolClient, op: OperationRow) {
+  const { rows } = await tx.query<{ kind: DiscrepancyKind; open: boolean }>(
+    `SELECT kind, bool_or(status = 'open') AS open FROM discrepancies
+     WHERE operation_id = $1 GROUP BY kind`,
+    [op.id],
+  );
+  return new Map(rows.map(({ kind, open }) => [kind, open]));
+}
+
+export type FactContext = { source: FactSource; actor: Actor };
+
+/** Who acts when the system draws a conclusion from a fact, whoever has brought it. */
+export const systemActor = ({ actor, source }: FactContext): SystemActor =>
+  actor.kind === 'system' ? actor : { kind: 'system', name: SYSTEM_ACTOR[source] };
 
 /** Rows already passed to applyFact: one read of a row serves one decision. */
 const used = new WeakSet<OperationRow>();
@@ -69,7 +90,7 @@ export async function applyFact(
   tx: PoolClient,
   op: OperationRow,
   fact: Fact,
-  ctx: { source: FactSource; actor: Actor },
+  ctx: FactContext,
 ): Promise<Disposition> {
   if (fact.operationId !== op.id) {
     throw new Error(`fact about another operation: ${fact.operationId}, locked ${op.id}`);
@@ -77,19 +98,26 @@ export async function applyFact(
   if (used.has(op)) throw outdated(op);
   used.add(op);
   const { source } = ctx;
-  const system: SystemActor =
-    ctx.actor.kind === 'system' ? ctx.actor : { kind: 'system', name: SYSTEM_ACTOR[source] };
+  const system = systemActor(ctx);
   const theirs: Content = {
     execution: EXECUTION[fact.status],
     result: fact.result,
     error: fact.error,
   };
-  const disposition = decide(op, fact.version, theirs);
+  const known = await knownDiscrepancies(tx, op);
+  // The other side has another order under this id, open or closed makes no difference: whatever
+  // it reports is not the outcome of ours.
+  const foreign = known.has('content_mismatch');
+  const disposition = decide(op, fact.version, theirs, foreign);
   const applied = disposition === 'applied';
   const wasRejected = applied && op.delivery === 'rejected';
 
+  const told = describe(fact.version, THEIR_WORDS[fact.status], fact);
+  const ourState = describe(op.external_version, OUR_WORDS[op.execution], op);
+
+  const contradicts = (disposition === 'conflict' && !foreign) || wasRejected;
   const opened =
-    (disposition === 'conflict' || wasRejected) &&
+    contradicts &&
     (await openDiscrepancy(tx, {
       externalOperationId: op.id,
       kind: 'contradiction',
@@ -106,7 +134,12 @@ export async function applyFact(
         result: fact.result,
         error: fact.error,
       },
-    })) === 'opened';
+      actor: ctx.actor,
+      source,
+      reason: wasRejected
+        ? `Внешняя система отклонила операцию, а теперь сообщает: ${told}`
+        : `Внешняя система сообщает: ${told}. У нас ${ourState}`,
+    })) !== null;
   const returned = opened && op.control === 'released';
 
   const before = {
@@ -137,8 +170,6 @@ export async function applyFact(
   }
   if (applied) await tx.query('DELETE FROM outbox WHERE operation_id = $1', [op.id]);
 
-  const told = describe(fact.version, THEIR_WORDS[fact.status], fact);
-  const known = describe(op.external_version, OUR_WORDS[op.execution], op);
   const record = (event: AuditEvent, reason: string) =>
     writeAudit(tx, {
       actor: ctx.actor,
@@ -156,17 +187,22 @@ export async function applyFact(
       ? '. Раньше она отклонила эту операцию: есть расхождение «противоречие»'
       : '';
     await record('fact_applied', `Внешняя система сообщила: ${told}${note}`);
+  } else if (foreign) {
+    await record(
+      'fact_not_ours',
+      `Внешняя система сообщила: ${told}. Факт не применён: под этим ID у неё другое содержание, это результат чужого поручения`,
+    );
   } else if (disposition === 'stale') {
     await record(
       'fact_stale',
-      `Устаревшее сообщение внешней системы: ${told}. У нас ${known}, состояние не изменено`,
+      `Устаревшее сообщение внешней системы: ${told}. У нас ${ourState}, состояние не изменено`,
     );
   } else if (disposition === 'conflict' && (opened || source !== 'reconciliation')) {
     // reconciliation meets the same contradiction on every run; one record is enough
     const note = opened ? 'открыто расхождение «противоречие»' : 'такое расхождение уже есть';
     await record(
       'fact_conflict',
-      `Сообщение внешней системы противоречит нашим данным: ${told}. У нас ${known}, состояние не изменено, ${note}`,
+      `Сообщение внешней системы противоречит нашим данным: ${told}. У нас ${ourState}, состояние не изменено, ${note}`,
     );
   }
 
@@ -185,14 +221,16 @@ export async function applyFact(
   }
 
   const settle = { operationId: op.id, actor: system, source };
-  if ((applied || disposition === 'duplicate') && isFinal(after.execution)) {
+  const settled = applied || disposition === 'duplicate';
+  if (settled && isFinal(after.execution) && known.get('result_overdue')) {
     await closeBySystem(tx, {
       ...settle,
       kind: 'result_overdue',
       reason: 'Получен итог исполнения',
     });
   }
-  if (source === 'state_query' || source === 'reconciliation') {
+  const asked = source === 'state_query' || source === 'reconciliation';
+  if (asked && known.get('missing_externally')) {
     // whatever the disposition, the other side has answered about this operation
     await closeBySystem(tx, {
       ...settle,
