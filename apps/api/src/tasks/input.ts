@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { isStorable, isUuid } from '../validation.js';
 import { type Content, normalizeText } from './content.js';
 import { STATUS_CODES, type StatusCode } from './initiator-status.js';
 
@@ -16,12 +17,6 @@ const TEXT_LIMITS = { title: 200, object_code: 50, instructions: 4000 } as const
 const MAX_SEARCH = 200;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID.test(v);
-
-/** PostgreSQL stores neither U+0000 nor a lone surrogate. */
-const isStorable = (text: string) => !text.includes('\u0000') && !/\p{Surrogate}/u.test(text);
 
 const invalid = (fields: Record<string, string>) =>
   new BadRequestException({ code: 'VALIDATION', message: 'Проверьте поля запроса', fields });

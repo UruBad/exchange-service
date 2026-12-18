@@ -4,13 +4,13 @@ import { DB_POOL } from '../db/health.js';
 import { withTx } from '../db/tx.js';
 import { writeAudit } from '../exchange/audit.js';
 import type { Control, Delivery, Execution } from '../exchange/lock.js';
+import { isUuid } from '../validation.js';
 import { contentHash, similarityHash } from './content.js';
 import { initiatorStatus, RESULT_OVERDUE_SQL, STATUS_CODE_SQL } from './initiator-status.js';
 import {
   type CreateTask,
   type Cursor,
   encodeCursor,
-  isUuid,
   type ListName,
   type ListQuery,
   type PageQuery,

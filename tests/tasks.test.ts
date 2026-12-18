@@ -9,6 +9,7 @@ import {
   type StatusInput,
 } from '../apps/api/src/tasks/initiator-status.js';
 import { type Client, loginAs, type Reply } from './support/client.js';
+import { applicationIsBlocked } from './support/locks.js';
 import { type Stack, startStack } from './support/stack.js';
 
 let stack: Stack;
@@ -107,30 +108,17 @@ async function rowsOf(authorId: string) {
 const ONE_OF_EACH = { tasks: 1, operations: 1, outbox: 1, audit: 1 };
 const NOTHING = { tasks: 0, operations: 0, outbox: 0, audit: 0 };
 
-/** Waits until an application connection is blocked by a lock the test holds. */
-async function applicationIsBlocked() {
-  const end = Date.now() + 4000;
-  for (;;) {
-    const { rows } = await stack.appOwnerDb.query(
-      `SELECT 1 FROM pg_stat_activity WHERE usename = 'app_runtime' AND wait_event_type = 'Lock'`,
-    );
-    if (rows.length > 0) return;
-    if (Date.now() > end) throw new Error('the request did not block');
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
-
 /**
  * Plays the winner of a race: writes `fields` as a complete task in an open transaction,
- * starts `request`, commits once the request is blocked, and returns its reply.
+ * starts `request`, ends the transaction once `waiting` requests are blocked, and returns the reply.
  * With `lockOperations` the request is stopped earlier, between its key lookup and its checks.
  */
-async function loseRaceTo(
+async function loseRaceTo<T = Reply>(
   author: { id: string },
   fields: Fields,
-  request: () => Promise<Reply>,
-  lockOperations = false,
-): Promise<{ winner: string; reply: Reply }> {
+  request: () => Promise<T>,
+  { lockOperations = false, waiting = 1, end = 'COMMIT' as 'COMMIT' | 'ROLLBACK' } = {},
+): Promise<{ winner: string; reply: T }> {
   const content = fields as {
     title: string;
     object_code: string;
@@ -158,8 +146,8 @@ async function loseRaceTo(
     );
     await tx.query('INSERT INTO operations (task_id) VALUES ($1)', [rows[0].id]);
     const pending = request();
-    await applicationIsBlocked();
-    await tx.query('COMMIT');
+    await applicationIsBlocked(stack.appOwnerDb, waiting);
+    await tx.query(end);
     return { winner: rows[0].id, reply: await pending };
   } finally {
     await tx.query('ROLLBACK').catch(() => {});
@@ -217,15 +205,28 @@ describe('T-01: один ключ, одно задание', () => {
     expect(other.reply.body).toMatchObject({ code: 'KEY_REUSED', task_id: other.winner });
   });
 
+  test('победитель откатился, пока другие ждали: один 201, остальные 200', async () => {
+    const anna = await newInitiator();
+    const body = draft();
+    const { winner, reply: replies } = await loseRaceTo(
+      anna,
+      body,
+      () => Promise.all(Array.from({ length: 5 }, () => anna.post('/api/tasks', body))),
+      { waiting: 5, end: 'ROLLBACK' },
+    );
+    expect(replies.map((r) => r.status).sort()).toEqual([200, 200, 200, 200, 201]);
+    const created = new Set(replies.map((r) => item(r).id));
+    expect(created.size).toBe(1);
+    expect(created).not.toContain(winner);
+    expect(await rowsOf(anna.id)).toEqual(ONE_OF_EACH);
+  });
+
   test('победитель с тем же ключом не выглядит похожим заданием', async () => {
     const anna = await newInitiator();
     const body = draft();
-    const { winner, reply } = await loseRaceTo(
-      anna,
-      body,
-      () => anna.post('/api/tasks', body),
-      true,
-    );
+    const { winner, reply } = await loseRaceTo(anna, body, () => anna.post('/api/tasks', body), {
+      lockOperations: true,
+    });
     expect(reply.status).toBe(200);
     expect(item(reply).id).toBe(winner);
   });
@@ -235,12 +236,9 @@ describe('T-01: один ключ, одно задание', () => {
     const original = await create(anna);
     await setState(original, { delivery: 'rejected' });
     const body = draft({ corrects_task_id: original });
-    const { winner, reply } = await loseRaceTo(
-      anna,
-      body,
-      () => anna.post('/api/tasks', body),
-      true,
-    );
+    const { winner, reply } = await loseRaceTo(anna, body, () => anna.post('/api/tasks', body), {
+      lockOperations: true,
+    });
     expect(reply.status).toBe(200);
     expect(item(reply).id).toBe(winner);
   });
@@ -346,7 +344,7 @@ describe('создание: одна транзакция', () => {
         actor: { kind: 'system', name: 'reconciler' },
         entity: 'discrepancy',
         entityId,
-        event: 'closed',
+        event: 'discrepancy_closed',
         reason: 'устранено',
         before: { status: 'open' },
         after: { status: 'closed' },
@@ -366,7 +364,7 @@ describe('создание: одна транзакция', () => {
         actor_name: 'reconciler',
         entity: 'discrepancy',
         operation_id: null,
-        action: 'closed',
+        action: 'discrepancy_closed',
         reason: 'устранено',
         before: { status: 'open' },
         after: { status: 'closed' },
@@ -812,7 +810,11 @@ describe('списки', () => {
     for (const qs of [...cursors, ...limits, ...rest]) {
       expect((await anna.get(`/api/tasks?${qs}`)).status, qs).toBe(400);
     }
-    expect((await anna.get(`/api/tasks?${cursors.at(-1)}`)).status).toBe(400);
+    // a cursor belongs to its own list: the same values pass or fail by the list name only
+    const report = (list: string) =>
+      anna.get(`/api/report?cursor=${cur([list, '2026-12-01T00:00:00.000000Z', id])}`);
+    expect((await report('report')).status).toBe(200);
+    expect((await report('tasks')).status).toBe(400);
   });
 
   test('поиск: тема и код, без учёта регистра, % _ и \\ буквально', async () => {

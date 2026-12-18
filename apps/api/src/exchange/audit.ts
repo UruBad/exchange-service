@@ -1,15 +1,27 @@
 import type { PoolClient } from 'pg';
+import type { FactSource } from './fact.js';
 
 export type Actor =
   { kind: 'user'; id: string } | { kind: 'system'; name: 'worker' | 'callback' | 'reconciler' };
+
+/** Every event the history may hold. `reason` says in words what happened. */
+export type AuditEvent =
+  | 'task_created'
+  | 'fact_applied'
+  | 'fact_stale'
+  | 'fact_conflict'
+  | 'control_returned'
+  | 'discrepancy_closed';
 
 export type AuditRecord = {
   actor: Actor;
   entity: string;
   entityId: string;
-  event: string;
+  event: AuditEvent;
   /** Groups the record into the history of this operation, whatever the entity is. */
   operationId?: string;
+  /** The way an external fact reached us, if the record is about one. */
+  source?: FactSource;
   reason?: string;
   before?: unknown;
   after?: unknown;
@@ -22,8 +34,8 @@ export async function writeAudit(tx: PoolClient, record: AuditRecord): Promise<v
   const { actor } = record;
   await tx.query(
     `INSERT INTO audit_log (actor_kind, actor_id, actor_name, entity, entity_id, operation_id,
-                            action, reason, before, after)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+                            action, source, reason, before, after)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
     [
       actor.kind,
       actor.kind === 'user' ? actor.id : null,
@@ -32,6 +44,7 @@ export async function writeAudit(tx: PoolClient, record: AuditRecord): Promise<v
       record.entityId,
       record.operationId ?? null,
       record.event,
+      record.source ?? null,
       record.reason ?? null,
       json(record.before),
       json(record.after),
