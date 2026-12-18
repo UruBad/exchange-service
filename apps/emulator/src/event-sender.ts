@@ -18,9 +18,18 @@ const LEASE_MARGIN_MS = 5000;
 /** Parallel senders, so that one slow answer does not hold back the other operations. */
 const LANES = 4;
 
-type EventRow = { id: string; operation_id: string; body: string; attempts: number };
+type EventRow = {
+  id: string;
+  operation_id: string;
+  body: string;
+  attempts: number;
+  duplicated: boolean;
+};
 
-/** Delivers outgoing_events: signed, at least once, in version order within an operation. */
+/**
+ * Delivers outgoing_events: signed, at least once, in version order within an operation unless a
+ * failure mode has put one of them last.
+ */
 @Injectable()
 export class EventSender implements OnApplicationBootstrap, BeforeApplicationShutdown {
   private lanes: Poller[] = [];
@@ -47,27 +56,34 @@ export class EventSender implements OnApplicationBootstrap, BeforeApplicationShu
     const event = await this.claim();
     if (!event) return this.giveUpInterrupted();
     const problem = await this.send(event.body);
+    if (problem === null && event.duplicated) await this.send(event.body);
     await this.settle(event, problem);
     return true;
   }
 
   /**
    * Takes the next due event for the length of the lease and counts the attempt before it is
-   * made, so a crash uses up an attempt too. An event waits for the earlier ones of its operation.
+   * made, so a crash uses up an attempt too. An event waits for the earlier ones of its operation;
+   * one that is sent last waits for a later one to exist and to be finished with.
    */
   private async claim(): Promise<EventRow | undefined> {
     const { rows } = await this.db.query<EventRow>(
       `UPDATE outgoing_events SET attempts = attempts + 1,
-              next_attempt_at = now() + $1 * interval '1 millisecond'
+              next_attempt_at = now()
+                + ($1 * CASE WHEN duplicated THEN 2 ELSE 1 END + $3) * interval '1 millisecond'
        WHERE id = (
          SELECT e.id FROM outgoing_events e
          WHERE e.status = 'pending' AND e.next_attempt_at <= now() AND e.attempts < $2
-           AND NOT EXISTS (SELECT 1 FROM outgoing_events earlier
-                           WHERE earlier.operation_id = e.operation_id
-                             AND earlier.version < e.version AND earlier.status = 'pending')
+           AND NOT EXISTS (SELECT 1 FROM outgoing_events other
+                           WHERE other.operation_id = e.operation_id AND other.status = 'pending'
+                             AND CASE WHEN e.sent_last THEN other.version > e.version
+                                      ELSE other.version < e.version AND NOT other.sent_last END)
+           AND (NOT e.sent_last OR EXISTS (SELECT 1 FROM outgoing_events later
+                                           WHERE later.operation_id = e.operation_id
+                                             AND later.version > e.version))
          ORDER BY e.next_attempt_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-       RETURNING id, operation_id, body, attempts`,
-      [this.config.callbackTimeoutMs + LEASE_MARGIN_MS, MAX_ATTEMPTS],
+       RETURNING id, operation_id, body, attempts, duplicated`,
+      [this.config.callbackTimeoutMs, MAX_ATTEMPTS, LEASE_MARGIN_MS],
     );
     return rows[0];
   }

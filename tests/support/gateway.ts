@@ -13,6 +13,8 @@ export type Call = {
   res: ServerResponse;
   /** Passes the request on to the real emulator. */
   forward(): Promise<{ status: number; body: string }>;
+  /** Does what it would do without a handler, an answer cut short included. */
+  relay(): Promise<void>;
   answer(status: number, body: string | Buffer, headers?: Record<string, string>): void;
 };
 export type Handler = (call: Call) => void | Promise<void>;
@@ -22,10 +24,7 @@ export type Handler = (call: Call) => void | Promise<void>;
  * one answer. Without a handler it only forwards.
  */
 export async function startGateway(target: string) {
-  const relay: Handler = async (call) => {
-    const { status, body } = await call.forward();
-    call.answer(status, body);
-  };
+  const relay: Handler = (call) => call.relay();
   let handler = relay;
   let calls: Call[] = [];
   const server = createServer(async (req, res) => {
@@ -44,6 +43,11 @@ export async function startGateway(target: string) {
           body: raw,
         });
         return { status: reply.status, body: await reply.text() };
+      },
+      async relay() {
+        const reply = await call.forward().catch(() => null);
+        if (reply) call.answer(reply.status, reply.body);
+        else res.destroy();
       },
       answer(status, body, headers = {}) {
         res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(body);

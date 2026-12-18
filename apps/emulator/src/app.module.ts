@@ -7,7 +7,9 @@ import { createPool } from './db/pool.js';
 import { ErrorFilter } from './error.filter.js';
 import { EventSender } from './event-sender.js';
 import { Executor } from './executor.js';
-import { OperationsController, OperationsService } from './operations.js';
+import { FailureModes } from './failure-modes.js';
+import { OperationsController } from './operations.controller.js';
+import { OperationsService } from './operations.js';
 
 @Module({
   controllers: [HealthController, OperationsController, ControlController],
@@ -17,6 +19,7 @@ import { OperationsController, OperationsService } from './operations.js';
     { provide: APP_FILTER, useClass: ErrorFilter },
     PoolShutdown,
     OperationsService,
+    FailureModes,
     Executor,
     EventSender,
   ],

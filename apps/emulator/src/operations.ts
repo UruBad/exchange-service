@@ -1,17 +1,8 @@
 import {
   BadRequestException,
-  Body,
   ConflictException,
-  Controller,
-  Get,
-  HttpStatus,
   Inject,
   Injectable,
-  NotFoundException,
-  Param,
-  Post,
-  Query,
-  Res,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import type { Pool } from 'pg';
@@ -46,7 +37,7 @@ export function snapshot(op: OperationRow) {
 }
 
 /** State queries also return the content, so that the caller can compare it with its own. */
-const details = (op: OperationRow) => ({
+export const details = (op: OperationRow) => ({
   ...snapshot(op),
   reference: op.reference,
   payload: op.payload,
@@ -118,7 +109,7 @@ const samePayload = (stored: Payload, given: unknown) =>
   Object.keys(given).length === PAYLOAD_FIELDS.length &&
   PAYLOAD_FIELDS.every((f) => given[f] === stored[f]);
 
-type ListQuery = { updated_since?: unknown; cursor?: unknown; limit?: unknown };
+export type ListQuery = { updated_since?: unknown; cursor?: unknown; limit?: unknown };
 
 function parseListQuery(query: ListQuery) {
   const invalid = (field: string) =>
@@ -211,34 +202,5 @@ export class OperationsService {
       items: items.map(details),
       next_cursor: rows.length > limit ? (items.at(-1)?.operation_id ?? null) : null,
     };
-  }
-}
-
-@Controller('operations')
-export class OperationsController {
-  constructor(@Inject(OperationsService) private readonly operations: OperationsService) {}
-
-  @Post()
-  async post(
-    @Body() body: unknown,
-    @Res({ passthrough: true }) res: { status(code: number): unknown },
-  ) {
-    const { created, operation } = await this.operations.accept(body);
-    res.status(created ? HttpStatus.ACCEPTED : HttpStatus.OK);
-    return snapshot(operation);
-  }
-
-  @Get()
-  list(@Query() query: ListQuery) {
-    return this.operations.list(query);
-  }
-
-  @Get(':id')
-  async one(@Param('id') id: string) {
-    const operation = await this.operations.find(id);
-    if (!operation) {
-      throw new NotFoundException({ code: 'NOT_FOUND', message: 'Операция не найдена' });
-    }
-    return details(operation);
   }
 }

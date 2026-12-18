@@ -32,7 +32,12 @@ CREATE TABLE outgoing_events (
   operation_id    text NOT NULL,
   version         integer NOT NULL,
   body            text NOT NULL, -- text, not jsonb: every retry sends and signs the same bytes
-  status          text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'undelivered')),
+  -- dropped: a failure mode lost it on purpose, it was never sent
+  status          text NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending', 'delivered', 'undelivered', 'dropped')),
+  -- effects of failure modes: send it twice; send it after the later events of the operation
+  duplicated      boolean NOT NULL DEFAULT false,
+  sent_last       boolean NOT NULL DEFAULT false,
   attempts        integer NOT NULL DEFAULT 0,
   next_attempt_at timestamptz NOT NULL DEFAULT now(),
   created_at      timestamptz NOT NULL DEFAULT now()
@@ -41,11 +46,12 @@ CREATE INDEX outgoing_events_due_idx ON outgoing_events (next_attempt_at) WHERE 
 CREATE INDEX outgoing_events_order_idx ON outgoing_events (operation_id, version);
 
 CREATE TABLE failure_modes (
-  mode            text PRIMARY KEY
-                  CHECK (mode IN ('unavailable', 'lose_response_after_execution', 'duplicate_event',
-                                  'delay_event', 'reorder_events', 'lose_event',
-                                  'garbled_response', 'garbled_event')),
+  kind            text PRIMARY KEY
+                  CHECK (kind IN ('unavailable', 'lose_response_after_execution', 'duplicate_event',
+                                  'delay_event', 'reorder_events', 'drop_event',
+                                  'malformed_response', 'malformed_event', 'hold_response')),
   enabled         boolean NOT NULL DEFAULT false,
+  -- units left; null: until turned off
   remaining       integer CHECK (remaining IS NULL OR remaining >= 0),
   params          jsonb NOT NULL DEFAULT '{}'::jsonb,
   updated_at      timestamptz NOT NULL DEFAULT now()

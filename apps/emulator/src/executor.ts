@@ -8,6 +8,7 @@ import {
 import type { Pool, PoolClient } from 'pg';
 import { DB_POOL } from './db/health.js';
 import { withTx } from './db/tx.js';
+import { FailureModes } from './failure-modes.js';
 import { type Failure, type OperationRow, type Result, snapshot } from './operations.js';
 import { logError, Poller } from './poller.js';
 
@@ -32,7 +33,10 @@ function outcomeOf(op: OperationRow): { result: Result } | { error: Failure } {
 export class Executor implements OnApplicationBootstrap, BeforeApplicationShutdown {
   private poller?: Poller;
 
-  constructor(@Inject(DB_POOL) private readonly db: Pool) {}
+  constructor(
+    @Inject(DB_POOL) private readonly db: Pool,
+    @Inject(FailureModes) private readonly modes: FailureModes,
+  ) {}
 
   onApplicationBootstrap() {
     this.poller = new Poller('executor', () => this.step());
@@ -63,12 +67,19 @@ export class Executor implements OnApplicationBootstrap, BeforeApplicationShutdo
     return progress;
   }
 
+  /** Executes at once, whatever the delay. Harmless if the loop does the same, or already has. */
+  async finish(operationId: string): Promise<void> {
+    await this.start(operationId);
+    await this.execute(operationId);
+  }
+
   /** accepted -> running. Returns false if another process has already done it. */
   async start(operationId: string): Promise<boolean> {
     return withTx(this.db, async (tx) => {
       const op = await lock(tx, operationId);
       if (op?.status !== 'accepted') return false;
-      await advance(tx, operationId, { status: 'running' });
+      const sent_last = (await this.modes.take('reorder_events', tx)) !== null;
+      await advance(tx, operationId, { status: 'running' }, { sent_last });
       return true;
     });
   }
@@ -83,14 +94,31 @@ export class Executor implements OnApplicationBootstrap, BeforeApplicationShutdo
         op.reference,
       ]);
       const outcome = outcomeOf(op);
-      await advance(tx, operationId, {
-        status: 'result' in outcome ? 'succeeded' : 'failed',
-        ...outcome,
-      });
+      const status = 'result' in outcome ? 'succeeded' : 'failed';
+      await advance(tx, operationId, { status, ...outcome }, await this.resultEvent(tx));
       return true;
     });
   }
+
+  /** The modes for the event with the result. A dropped event leaves the others untouched. */
+  private async resultEvent(tx: PoolClient): Promise<EventFailures> {
+    if (await this.modes.take('drop_event', tx)) return { dropped: true };
+    return {
+      delayMs: (await this.modes.take('delay_event', tx))?.ms,
+      duplicated: (await this.modes.take('duplicate_event', tx)) !== null,
+      malformed: (await this.modes.take('malformed_event', tx)) !== null,
+    };
+  }
 }
+
+/** How the event differs from an honest one. The operation itself is never affected. */
+type EventFailures = {
+  sent_last?: boolean;
+  dropped?: boolean;
+  delayMs?: number;
+  duplicated?: boolean;
+  malformed?: boolean;
+};
 
 async function lock(tx: PoolClient, operationId: string): Promise<OperationRow | undefined> {
   const { rows } = await tx.query<OperationRow>(
@@ -105,6 +133,7 @@ async function advance(
   tx: PoolClient,
   operationId: string,
   to: Pick<OperationRow, 'status'> & { result?: Result; error?: Failure },
+  failures: EventFailures,
 ) {
   const { rows } = await tx.query<OperationRow>(
     `UPDATE operations SET status = $2, result = $3, error = $4, version = version + 1,
@@ -114,17 +143,25 @@ async function advance(
   );
   const op = rows[0] as OperationRow;
   const eventId = randomUUID();
+  const body = JSON.stringify({
+    event_id: eventId,
+    ...snapshot(op),
+    occurred_at: op.updated_at.toISOString(),
+  });
   await tx.query(
-    'INSERT INTO outgoing_events (id, operation_id, version, body) VALUES ($1, $2, $3, $4)',
+    `INSERT INTO outgoing_events
+       (id, operation_id, version, body, status, sent_last, duplicated, next_attempt_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + $8 * interval '1 millisecond')`,
     [
       eventId,
       op.operation_id,
       op.version,
-      JSON.stringify({
-        event_id: eventId,
-        ...snapshot(op),
-        occurred_at: op.updated_at.toISOString(),
-      }),
+      // half of the JSON; it is signed when it is sent, so the signature is valid
+      failures.malformed ? body.slice(0, Math.ceil(body.length / 2)) : body,
+      failures.dropped ? 'dropped' : 'pending',
+      failures.sent_last ?? false,
+      failures.duplicated ?? false,
+      failures.delayMs ?? 0,
     ],
   );
 }

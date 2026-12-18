@@ -6,6 +6,7 @@ import { nextDelayMs } from '../apps/api/src/exchange/backoff.js';
 import { deliverOnce } from '../apps/api/src/exchange/deliver.js';
 import { ExternalClient } from '../apps/api/src/exchange/external-client.js';
 import { type Client, loginAs } from './support/client.js';
+import { exchangeOf, type Ids, type Item } from './support/exchange.js';
 import { type Call, type Gateway, type Handler, startGateway } from './support/gateway.js';
 import { latch } from './support/latch.js';
 import { applicationIsBlocked } from './support/locks.js';
@@ -50,38 +51,18 @@ function deliver(over: Over = {}) {
   });
 }
 
-type Ids = { task: string; operation: string };
-async function create(object_code = 'OBJ-1001'): Promise<Ids> {
-  const reply = await anna.post('/api/tasks', {
-    idempotency_key: randomUUID(),
-    title: 'Осмотр узла',
-    object_code,
-    instructions: 'Проверить давление',
-    confirm_similar: true,
-  });
-  expect(reply.status).toBe(201);
-  const task = (reply.body as { id: string }).id;
-  const { rows } = await stack.appOwnerDb.query('SELECT id FROM operations WHERE task_id = $1', [
-    task,
-  ]);
-  return { task, operation: rows[0].id };
-}
-
-const one = async (sql: string, id: string) => (await stack.appOwnerDb.query(sql, [id])).rows[0];
-const operation = (id: string) => one('SELECT * FROM operations WHERE id = $1', id);
-const queue = (id: string) =>
-  one(
-    `SELECT *, extract(epoch FROM next_attempt_at - now())::float8 AS due_in
-     FROM outbox WHERE operation_id = $1`,
-    id,
-  );
-const attempts = async (id: string) =>
-  (
-    await stack.appOwnerDb.query(
-      'SELECT * FROM delivery_attempts WHERE operation_id = $1 ORDER BY number',
-      [id],
-    )
-  ).rows;
+const {
+  create,
+  operation,
+  queue,
+  attempts,
+  makeDue,
+  expireLease,
+  view,
+  confirmed,
+  executions,
+  received,
+} = exchangeOf(() => ({ stack, client: anna }));
 const history = async (id: string) =>
   (
     await stack.appOwnerDb.query(
@@ -89,33 +70,8 @@ const history = async (id: string) =>
       [id],
     )
   ).rows;
-const makeDue = (id: string) =>
-  stack.appOwnerDb.query('UPDATE outbox SET next_attempt_at = now() WHERE operation_id = $1', [id]);
-/** What the clock does when a worker dies or hangs for longer than its lease. */
-const expireLease = (id: string) =>
-  stack.appOwnerDb.query('UPDATE outbox SET lease_until = now() WHERE operation_id = $1', [id]);
-
-type Item = { id: string; status: { text: string; code: string; tone: string }; result: string };
-const view = async (task: string) => (await anna.get(`/api/tasks/${task}`)).body as Item;
 const reported = async (task: string) =>
   ((await anna.get('/api/report')).body as { items: Item[] }).items.some((i) => i.id === task);
-const confirmed = (task: string) =>
-  expect.poll(async () => (await view(task)).status.text, { timeout: 15_000 }).toBe('Выполнено');
-
-/** The emulator's own record, counted by reference: a changed operation_id cannot hide a repeat. */
-const executions = async (task: string) =>
-  (await (await fetch(`${stack.emulatorUrl}/control/executions?reference=${task}`)).json()) as {
-    operation_id: string;
-  }[];
-const received = async (task: string) =>
-  (
-    (await (await fetch(`${stack.emulatorUrl}/control/operations`)).json()) as {
-      operation_id: string;
-      reference: string;
-      payload: unknown;
-      post_count: number;
-    }[]
-  ).filter((o) => o.reference === task);
 
 const factBody = (operation_id: string, over: object = {}) =>
   JSON.stringify({ operation_id, version: 1, status: 'accepted', ...over });

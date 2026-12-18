@@ -1,11 +1,31 @@
-import { Controller, Get, Inject, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Inject, Param, Put, Query } from '@nestjs/common';
 import type { Pool } from 'pg';
 import { DB_POOL } from './db/health.js';
+import { FailureModes } from './failure-modes.js';
 
-/** What really happened, for tests and the demonstration. No login: the port is on localhost. */
+/** What really happened, and the failure modes, for tests and the demonstration. No login: the port is on localhost. */
 @Controller('control')
 export class ControlController {
-  constructor(@Inject(DB_POOL) private readonly db: Pool) {}
+  constructor(
+    @Inject(DB_POOL) private readonly db: Pool,
+    @Inject(FailureModes) private readonly modes: FailureModes,
+  ) {}
+
+  @Get('failure-modes')
+  listModes() {
+    return this.modes.list();
+  }
+
+  @Put('failure-modes/:kind')
+  setMode(@Param('kind') kind: string, @Body() body: unknown) {
+    return this.modes.set(kind, body);
+  }
+
+  @Delete('failure-modes')
+  @HttpCode(204)
+  turnOffModes() {
+    return this.modes.turnOffAll();
+  }
 
   @Get('executions')
   async executions(@Query('reference') reference?: unknown) {
