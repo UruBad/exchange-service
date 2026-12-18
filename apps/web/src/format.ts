@@ -5,11 +5,23 @@ const dateTime = new Intl.DateTimeFormat('ru-RU', {
   hour: '2-digit',
   minute: '2-digit',
 });
+const moment = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'medium' });
 const time = new Intl.DateTimeFormat('ru-RU', { timeStyle: 'medium' });
 
 /** Local date and time. */
 export const formatDateTime = (iso: string | null) => (iso ? dateTime.format(new Date(iso)) : '');
+/** With seconds, where the order of events matters. */
+export const formatMoment = (iso: string | null) => (iso ? moment.format(new Date(iso)) : '');
 export const formatTime = (date: Date) => time.format(date);
+
+/** How long something has lasted, in its largest whole unit. */
+export function formatAge(iso: string): string {
+  const minutes = Math.floor((Date.now() - Date.parse(iso)) / 60_000);
+  if (minutes < 1) return 'меньше минуты';
+  if (minutes < 60) return `${minutes} мин`;
+  if (minutes < 48 * 60) return `${Math.floor(minutes / 60)} ч`;
+  return `${Math.floor(minutes / 60 / 24)} дн`;
+}
 
 const pad = (n: number, width = 2) => String(n).padStart(width, '0');
 /** The value of a date field for a local day. */

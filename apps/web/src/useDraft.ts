@@ -24,16 +24,22 @@ function isDraft(v: unknown): v is Draft {
   );
 }
 
-function read(name: string, userId: string): Draft | null {
+/** What this user has typed, or null. The caller checks the rest of the shape. */
+function readOwn(name: string, userId: string): Record<string, unknown> | null {
   try {
-    const draft: unknown = JSON.parse(sessionStorage.getItem(name) ?? 'null');
-    return isDraft(draft) && draft.userId === userId ? draft : null;
+    const stored: unknown = JSON.parse(sessionStorage.getItem(name) ?? 'null');
+    return isRecord(stored) && stored.userId === userId ? stored : null;
   } catch {
     return null;
   }
 }
 
-function write(name: string, draft: Draft) {
+function read(name: string, userId: string): Draft | null {
+  const draft = readOwn(name, userId);
+  return isDraft(draft) ? draft : null;
+}
+
+function write(name: string, draft: Draft | { userId: string; reason: string }) {
   try {
     sessionStorage.setItem(name, JSON.stringify(draft));
   } catch {
@@ -44,9 +50,25 @@ function write(name: string, draft: Draft) {
 /** Called on every login: what another person typed in this tab must not be left behind. */
 export function dropForeignDrafts(userId: string) {
   for (const name of Object.keys(sessionStorage)) {
-    if (name.startsWith(PREFIX) && !read(name, userId)) sessionStorage.removeItem(name);
+    if (name.startsWith(PREFIX) && !readOwn(name, userId)) sessionStorage.removeItem(name);
   }
 }
+
+const reasonName = (slot: string) => `${PREFIX}reason:${slot}`;
+
+/** The reason of one action on one record. It outlives everything but the success of the action. */
+export function useReason(userId: string, slot: string) {
+  const [reason, setReason] = useState(() => {
+    const stored = readOwn(reasonName(slot), userId)?.reason;
+    return typeof stored === 'string' ? stored : '';
+  });
+  const save = (next: string) => {
+    write(reasonName(slot), { userId, reason: next });
+    setReason(next);
+  };
+  return [reason, save] as const;
+}
+export const forgetReason = (slot: string) => sessionStorage.removeItem(reasonName(slot));
 
 /**
  * Fields and idempotency key of one form. They outlive a reload, a failed request and a new login

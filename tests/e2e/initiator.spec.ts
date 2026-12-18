@@ -45,13 +45,6 @@ test.describe('вход', () => {
     await signIn(page, author, '/login?next=//example.com/tasks');
     await expect(page).toHaveURL(/127\.0\.0\.1:\d+\/tasks$/);
   });
-
-  test('оператор видит заглушку, а не экраны инициатора', async ({ page, newUser }) => {
-    await signIn(page, await newUser('operator'));
-    await expect(page).toHaveURL(/\/operator$/);
-    await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-    await expect(page.getByRole('link', { name: 'Мои задания' })).toHaveCount(0);
-  });
 });
 
 test.describe('одно поручение, одно задание', () => {

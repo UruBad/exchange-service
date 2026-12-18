@@ -19,13 +19,8 @@ import { isDatabaseUnavailable } from '../http/error.filter.js';
 import { allowedActions, type Command } from './allowed.js';
 import type { BatchItem, CommandInput, ReasonedInput, ReleaseInput } from './input.js';
 import { actorName, SYSTEM } from './names.js';
-import {
-  MESSAGE_OPERATION_SQL,
-  OPEN_DISCREPANCIES_SQL,
-  readCard,
-  readDiscrepancies,
-  readMessages,
-} from './operations.js';
+import { readCard, readDiscrepancies, readMessages } from './operations.js';
+import { MESSAGE_OPERATION_SQL, OPEN_DISCREPANCIES_SQL } from './sql.js';
 
 export type Card = NonNullable<Awaited<ReturnType<typeof readCard>>>;
 /** `current` is the fresh state after the command, as the card endpoint returns it. */

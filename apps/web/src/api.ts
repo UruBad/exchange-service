@@ -21,7 +21,7 @@ export type TaskItem = {
   corrected_by_task_id: string | null;
 };
 export type TaskView = TaskItem & { instructions: string };
-export type TaskPage = { items: TaskItem[]; next_cursor: string | null; total?: number };
+export type Page<T> = { items: T[]; next_cursor: string | null; total?: number };
 
 /** No answer within this time counts as no answer at all. */
 const TIMEOUT_MS = 15_000;

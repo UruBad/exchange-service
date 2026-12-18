@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link } from 'react-router';
 import type { TaskItem } from '../../api.js';
 import type { Column } from '../../components/DataTable.js';
+import { Filters, useFilters } from '../../components/Filters.js';
+import { Pages } from '../../components/Pages.js';
 import { PageTitle } from '../../components/PageTitle.js';
 import { StatusBadge } from '../../components/StatusBadge.js';
 import { formatDateTime } from '../../format.js';
-import { Pages } from './Pages.js';
 
 /** Names of the filter only. The status of a task always comes from the server. */
 const STATES = [
@@ -46,30 +46,11 @@ const COLUMNS: Column<TaskItem>[] = [
   { key: 'created', header: 'Создано', width: '16%', render: (t) => formatDateTime(t.created_at) },
 ];
 
+const CHOICES = [{ name: 'state', label: 'Состояние', options: STATES }];
+const LISTING = { time: (t: TaskItem) => t.created_at };
+
 export function TaskList() {
-  const [params, setParams] = useSearchParams();
-  const q = params.get('q') ?? '';
-  const state = params.get('state') ?? '';
-  const [text, setText] = useState(q);
-  const applied = useRef(q);
-
-  // the address holds the filters, so that they outlive a reload and a login
-  useEffect(() => {
-    if (text === applied.current) return;
-    const timer = setTimeout(() => {
-      applied.current = text;
-      setParams((p) => withParam(p, 'q', text), { replace: true });
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [text, setParams]);
-  useEffect(() => {
-    if (q === applied.current) return;
-    applied.current = q; // changed by navigation, not by typing
-    setText(q);
-  }, [q]);
-
-  const filtered = q !== '' || state !== '';
-  const query = new URLSearchParams({ ...(q && { q }), ...(state && { state }) }).toString();
+  const { query, filtered } = useFilters(CHOICES, true);
   return (
     <>
       <div className="title-row">
@@ -78,40 +59,12 @@ export function TaskList() {
           Новое задание
         </Link>
       </div>
-      <search className="filters">
-        <div className="field">
-          <label htmlFor="q">Поиск</label>
-          <input
-            id="q"
-            type="search"
-            maxLength={200}
-            placeholder="Тема или код объекта"
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-          />
-        </div>
-        <div className="field">
-          <label htmlFor="state">Состояние</label>
-          <select
-            id="state"
-            value={state}
-            onChange={(e) =>
-              setParams((p) => withParam(p, 'state', e.target.value), { replace: true })
-            }
-          >
-            <option value="">Все</option>
-            {STATES.map(([code, label]) => (
-              <option key={code} value={code}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </div>
-      </search>
+      <Filters choices={CHOICES} search="Тема или код объекта" />
       <Pages
         key={query}
         path="/api/tasks"
         query={query}
+        listing={LISTING}
         caption="Мои задания"
         columns={COLUMNS}
         empty={
@@ -124,11 +77,4 @@ export function TaskList() {
       />
     </>
   );
-}
-
-function withParam(params: URLSearchParams, name: string, value: string) {
-  const next = new URLSearchParams(params);
-  if (value) next.set(name, value);
-  else next.delete(name);
-  return next;
 }

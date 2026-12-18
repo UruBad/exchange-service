@@ -9,14 +9,8 @@ import { discrepancyReason } from './advice.js';
 import { allowedActions } from './allowed.js';
 import type { DiscrepanciesQuery, OperationsQuery } from './input.js';
 import { actorName, SYSTEM } from './names.js';
-
-/** Ids of the open discrepancies of an operation, oldest first; `o` is the operations row. */
-export const OPEN_DISCREPANCIES_SQL = `ARRAY(SELECT x.id::text FROM discrepancies x
-  WHERE x.operation_id = o.id AND x.status = 'open' ORDER BY x.opened_at, x.id)`;
-
-/** The id of our operation a message is about; an id in another form is not ours. */
-export const MESSAGE_OPERATION_SQL = `CASE WHEN e.operation_id ~
-  '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN e.operation_id::uuid END`;
+import { readProblems } from './queue.js';
+import { OPEN_DISCREPANCIES_SQL } from './sql.js';
 
 /** Enough to recognise a message; the whole body may have 64 KB. */
 const BODY_EXCERPT = 4000;
@@ -125,6 +119,7 @@ export async function readCard(tx: PoolClient, id: string) {
   );
   return {
     ...toSummary(rows[0]),
+    problems: await readProblems(tx, 'o.id = $1', id),
     attempts: attempts.rows,
     events: await readMessages(tx, 'e.operation_id = $1::text', id),
     actions: actions.rows,
@@ -194,10 +189,15 @@ export async function listDiscrepancies(
   return toPage('discrepancies', rows, limit, toDiscrepancy);
 }
 
-/** One quarantined message with its body, for a person to read before closing it, or null. */
+/**
+ * One quarantined message with its body, for a person to read before closing it, or null.
+ * `problem` is its row in the queue; a closed one has none.
+ */
 export async function getMessage(pool: Pool, id: string) {
   const [message] = await readMessages(pool, 'e.id = $1', id, MAX_BODY_BYTES);
-  return message?.disposition === 'quarantined' ? message : null;
+  if (message?.disposition !== 'quarantined') return null;
+  const [problem = null] = await readProblems(pool, 'e.id = $1', id);
+  return { ...message, problem };
 }
 
 /**

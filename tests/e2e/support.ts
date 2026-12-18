@@ -1,11 +1,35 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { test as base, expect, type Page } from '@playwright/test';
 import { type Client, loginAs } from '../support/client.js';
-import { type Stack, startStack } from '../support/stack.js';
+import {
+  CALLBACK_SECRET,
+  EMULATOR_TOKEN,
+  type Proc,
+  type Stack,
+  startStack,
+} from '../support/stack.js';
 
 export type User = { id: string; login: string };
 export type Fields = { title: string; object_code: string; instructions: string };
+
+/** Short limits, so that a failure reaches the operator in a second or two. */
+const WORKER_ENV = {
+  SCHEDULES: 'on',
+  WORKER_POLL_MS: '100',
+  RETRY_BASE_MS: '200',
+  MAX_ATTEMPTS: '3',
+  RECONCILE_INTERVAL_MS: '3600000', // only the runs that a test asks for
+  RECONCILE_POLL_MS: '100',
+  RECONCILE_RETRY_MS: '50',
+  RESULT_OVERDUE_MS: '1500',
+  DB_RETRY_PAUSE_MS: '200',
+};
+let worker: Proc | undefined;
+export const stopWorker = () => worker?.kill('SIGTERM');
+export async function startWorker(stack: Stack) {
+  worker = await stack.spawnWorker(WORKER_ENV);
+}
 
 /** The full stack with its loops on; every test gets an author of its own. */
 export const test = base.extend<
@@ -20,7 +44,7 @@ export const test = base.extend<
         emulatorEnv: { SCHEDULES: 'on', EXECUTION_DELAY_MS: '300', CALLBACK_RETRY_BASE_MS: '200' },
       });
       try {
-        await stack.spawnWorker({ SCHEDULES: 'on', WORKER_POLL_MS: '100', RETRY_BASE_MS: '200' });
+        await startWorker(stack);
         await use(stack);
       } finally {
         await stack.stop();
@@ -166,6 +190,74 @@ export async function openOverdue(stack: Stack, taskId: string) {
      SELECT id::text, id, 'result_overdue', 'f' FROM operations WHERE task_id = $1`,
     [taskId],
   );
+}
+
+/** What the emulator and the other side do; the failures themselves are the emulator's own. */
+export function emulatorOf(stack: Stack) {
+  const json = { 'content-type': 'application/json' };
+  const modes = `${stack.emulatorUrl}/control/failure-modes`;
+  const turnOn = async (kind: string, remaining: number | null = null, params: object = {}) => {
+    const body = JSON.stringify({ enabled: true, remaining, params });
+    const res = await fetch(`${modes}/${kind}`, { method: 'PUT', headers: json, body });
+    expect(res.status, kind).toBe(200);
+  };
+  return {
+    turnOn,
+    turnOff: async () => {
+      expect((await fetch(modes, { method: 'DELETE' })).status).toBe(204);
+    },
+    /** No event of the next operation arrives within the test. */
+    async withholdEvents() {
+      await turnOn('reorder_events', 1);
+      await turnOn('delay_event', 1, { ms: 3_600_000 });
+    },
+    releaseEvents: (operation: string) =>
+      stack.emulatorDb.query(
+        'UPDATE outgoing_events SET next_attempt_at = now() WHERE operation_id = $1',
+        [operation],
+      ),
+    executions: async (reference: string) =>
+      (await (
+        await fetch(`${stack.emulatorUrl}/control/executions?reference=${reference}`)
+      ).json()) as unknown[],
+    /** Another caller gives the emulator an order of its own. */
+    async postForeign(id: string, reference: string, title: string) {
+      const payload = { title, object_code: 'OBJ-1001', instructions: title };
+      const res = await fetch(`${stack.emulatorUrl}/operations`, {
+        method: 'POST',
+        headers: { ...json, authorization: `Bearer ${EMULATOR_TOKEN}` },
+        body: JSON.stringify({ operation_id: id, attempt_id: randomUUID(), reference, payload }),
+      });
+      expect(res.status).toBe(202);
+    },
+    /** A signed message of the external system, whatever is in it. */
+    async callback(raw: string, status: number) {
+      const signature = createHmac('sha256', CALLBACK_SECRET).update(raw).digest('hex');
+      const res = await fetch(`${stack.apiUrl}/api/integration/events`, {
+        method: 'POST',
+        headers: { ...json, 'x-signature': `sha256=${signature}` },
+        body: raw,
+      });
+      expect(res.status).toBe(status);
+    },
+  };
+}
+
+/** Nothing of other tests may stand in the queue, which all operators share. */
+export async function cleanStack(stack: Stack) {
+  await emulatorOf(stack).turnOff();
+  const truncate = () =>
+    stack.appOwnerDb
+      .query(
+        `TRUNCATE tasks, operations, outbox, delivery_attempts, inbox_events, operator_actions,
+                  audit_log, discrepancies, reconciliation_runs CASCADE`,
+      )
+      .then(
+        () => 'done',
+        (err) => err.code, // the worker is never still, and a deadlock ends one of the two
+      );
+  await expect.poll(truncate).toBe('done');
+  await stack.emulatorDb.query('TRUNCATE operations, executions, outgoing_events');
 }
 
 export { expect };

@@ -1,9 +1,9 @@
 import { Link, useSearchParams } from 'react-router';
 import type { TaskItem } from '../../api.js';
 import type { Column } from '../../components/DataTable.js';
+import { Pages } from '../../components/Pages.js';
 import { PageTitle } from '../../components/PageTitle.js';
 import { formatDateTime, localDayStart, toDateInput } from '../../format.js';
-import { Pages } from './Pages.js';
 
 const COLUMNS: Column<TaskItem>[] = [
   {
@@ -21,6 +21,8 @@ const COLUMNS: Column<TaskItem>[] = [
   { key: 'object', header: 'Объект', width: '14%', render: (t) => t.object_code },
   { key: 'result', header: 'Результат', width: '35%', render: (t) => t.result },
 ];
+
+const LISTING = { time: (t: TaskItem) => t.confirmed_at };
 
 /** The current month, unless the address says otherwise. An empty field means no bound. */
 function period(params: URLSearchParams) {
@@ -81,7 +83,8 @@ export function Report() {
           query={range.query}
           caption="Подтверждённые выполнения"
           columns={COLUMNS}
-          summary={(total) => `Выполнено заданий: ${total}`}
+          listing={LISTING}
+          header={({ total }) => <p className="total">Выполнено заданий: {total}</p>}
           empty={<p>За этот период подтверждённых выполнений нет.</p>}
         />
       )}

@@ -1,11 +1,11 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { DiscrepancyKind } from '../exchange/discrepancies.js';
 import type { Control, Delivery, Execution } from '../exchange/lock.js';
 import { cursorTime, toPage } from '../tasks/input.js';
 import { discrepancyAdvice, messageAdvice, operationAdvice } from './advice.js';
-import { allowedActions } from './allowed.js';
+import { allowedActions, type Command } from './allowed.js';
 import type { QueueKind, QueueQuery } from './input.js';
-import { MESSAGE_OPERATION_SQL, OPEN_DISCREPANCIES_SQL } from './operations.js';
+import { MESSAGE_OPERATION_SQL, OPEN_DISCREPANCIES_SQL } from './sql.js';
 
 type Row = {
   type: QueueKind;
@@ -25,6 +25,7 @@ type Row = {
   not_found: boolean;
   /** It has another order under our id, so no fact about the operation is ever applied. */
   foreign_content: boolean;
+  title: string | null;
   /** The signs of the operation; null if it is not ours. */
   delivery: Delivery | null;
   execution: Execution;
@@ -38,6 +39,10 @@ export type QueueItem = {
   reason: string;
   since: Date;
   recommended_action: string;
+  /** Of the task; null if the operation is not ours. */
+  title: string | null;
+  /** What may be done with the operation; empty if it is not ours. */
+  allowed_actions: Command[];
   /** Of the operation, for `seen_discrepancies` of a release; empty if it is not ours. */
   open_discrepancies: string[];
   row_version: number;
@@ -54,7 +59,7 @@ const ABOUT_OPERATION = (since: string) => `${OPEN_DISCREPANCIES_SQL} AS open_di
              WHERE a.operation_id = o.id))) AS not_found,
   EXISTS (SELECT FROM discrepancies x
           WHERE x.operation_id = o.id AND x.kind = 'content_mismatch') AS foreign_content,
-  o.delivery, o.execution, o.control`;
+  (SELECT t.title FROM tasks t WHERE t.id = o.task_id) AS title, o.delivery, o.execution, o.control`;
 
 /** Every part is read by its own partial index, oldest first, and gives at most one page. */
 const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
@@ -89,28 +94,46 @@ const PARTS: Record<QueueKind, { time: string; id: string; sql: string }> = {
   },
 };
 
+const NAMES = `(type, id, operation_id, since, row_version, reason, external_id, kind, outcome,
+  open_discrepancies, not_found, foreign_content, title, delivery, execution, control)`;
+const ALL_PARTS = [PARTS.operation, PARTS.discrepancy, PARTS.inbox];
+
+/** What the queue holds about one operation or one message, oldest first. */
+export async function readProblems(
+  db: Pool | PoolClient,
+  where: 'o.id = $1' | 'e.id = $1',
+  id: string,
+): Promise<QueueItem[]> {
+  const parts = where === 'e.id = $1' ? [PARTS.inbox] : ALL_PARTS;
+  const { rows } = await db.query<Row>(
+    `SELECT p.* FROM (${parts.map(({ sql }) => `${sql} AND ${where}`).join(' UNION ALL ')}) AS p ${NAMES}
+     ORDER BY p.since, p.id`,
+    [id],
+  );
+  return rows.map(toItem);
+}
+
 /** Problems that wait for an operator, oldest first by (time, id). One query for a page. */
 export async function listQueue(
   db: Pool,
   { kind, cursor, limit }: QueueQuery,
 ): Promise<{ items: QueueItem[]; next_cursor: string | null }> {
-  const parts = kind ? [PARTS[kind]] : [PARTS.operation, PARTS.discrepancy, PARTS.inbox];
+  const parts = kind ? [PARTS[kind]] : ALL_PARTS;
   const union = parts.map(({ time, id, sql }) => {
     const after = cursor ? `AND (${time}, ${id}) > ($2::timestamptz, $3::uuid)` : '';
     return `(${sql} ${after} ORDER BY ${time}, ${id} LIMIT $1)`;
   });
-  const names = `(type, id, operation_id, since, row_version, reason, external_id, kind, outcome,
-                  open_discrepancies, not_found, foreign_content, delivery, execution, control)`;
   const { rows } = await db.query<Row>(
     `SELECT p.*, ${cursorTime('p.since')} AS cursor_at
-     FROM (${union.join(' UNION ALL ')}) AS p ${names} ORDER BY p.since, p.id LIMIT $1`,
+     FROM (${union.join(' UNION ALL ')}) AS p ${NAMES} ORDER BY p.since, p.id LIMIT $1`,
     [limit + 1, ...(cursor ? [cursor.at, cursor.id] : [])],
   );
   return toPage('queue', rows, limit, toItem);
 }
 
 function toItem(row: Row): QueueItem {
-  const { reason, recommended_action } = advice(row);
+  const allowed_actions = row.delivery ? allowedActions({ ...row, delivery: row.delivery }) : [];
+  const { reason, recommended_action } = advice(row, allowed_actions);
   return {
     type: row.type,
     id: row.id,
@@ -119,17 +142,18 @@ function toItem(row: Row): QueueItem {
     reason: row.operation_id || !row.external_id ? reason : `${reason} (${row.external_id})`,
     since: row.since,
     recommended_action,
+    title: row.title,
+    allowed_actions,
     open_discrepancies: row.open_discrepancies,
     row_version: Number(row.row_version),
   };
 }
 
-function advice(row: Row) {
-  const { delivery } = row;
+function advice(row: Row, allowed: Command[]) {
   const known = {
     notFound: row.not_found,
     foreign: row.foreign_content,
-    canRetry: delivery !== null && allowedActions({ ...row, delivery }).includes('retry'),
+    canRetry: allowed.includes('retry'),
   };
   if (row.type === 'operation') return operationAdvice(row.reason, row, known);
   if (row.type === 'inbox') return messageAdvice(row.reason, row.operation_id !== null, known);

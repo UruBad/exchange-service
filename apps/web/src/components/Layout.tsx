@@ -3,7 +3,8 @@ import { NavLink } from 'react-router';
 import { useSession, useUser } from '../session.js';
 import { Notice } from './Notice.js';
 
-export type NavItem = { to: string; label: string };
+/** `end`: other sections have addresses under this one. */
+export type NavItem = { to: string; label: string; end?: boolean };
 
 export function Layout({ nav, children }: { nav: NavItem[]; children: ReactNode }) {
   const user = useUser();
@@ -20,7 +21,7 @@ export function Layout({ nav, children }: { nav: NavItem[]; children: ReactNode 
         <div className="header-inner">
           <nav aria-label="Разделы">
             {nav.map((item) => (
-              <NavLink key={item.to} to={item.to}>
+              <NavLink key={item.to} to={item.to} end={item.end ?? false}>
                 {item.label}
               </NavLink>
             ))}

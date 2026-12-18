@@ -76,6 +76,8 @@ type QueueItem = {
   reason: string;
   since: string;
   recommended_action: string;
+  title: string | null;
+  allowed_actions: Command[];
   open_discrepancies: string[];
   row_version: number;
 };
@@ -88,6 +90,7 @@ type Card = Fields & {
   events: Fields[];
   actions: Fields[];
   discrepancies: (Fields & { id: string; row_version: number })[];
+  problems: QueueItem[];
   history: (Fields & { action: string; actor: string; reason: string | null })[];
 };
 
@@ -1383,11 +1386,17 @@ describe('закрыть расхождение или сообщение', () =
         closed_by: null,
         close_reason: null,
         row_version: 1,
+        problem: (await wholeQueue('kind=inbox')).find((item) => item.id === stored.id),
       });
+      expect(shown.problem).toMatchObject({ operation_id: null, title: null });
       expect(JSON.parse(shown.body as string)).toMatchObject({ event_id, note });
 
       await close(olga, 'inbox', stored.id, shown.row_version as number);
-      expect(body(await read(stored.id))).toMatchObject({ closed_by: OLGA, row_version: 2 });
+      expect(body(await read(stored.id))).toMatchObject({
+        closed_by: OLGA,
+        row_version: 2,
+        problem: null,
+      });
     });
 
     test('не UTF-8 и U+0000 показаны безопасно; длинное тело обрезано, размер назван', async () => {
@@ -1457,16 +1466,26 @@ describe('очередь проблем', () => {
       reason: NEEDS_HELP.delivery_reason,
       since: expect.stringMatching(/^\d{4}-.*Z$/),
       recommended_action: expect.any(String),
+      title: 'Осмотр узла',
+      allowed_actions: ['retry', 'query-state', 'release'],
       open_discrepancies: [],
       row_version: 1,
     });
     expect(row(open.id)).toMatchObject({
       type: 'discrepancy',
       operation_id: overdue,
+      title: 'Осмотр узла',
+      allowed_actions: ['query-state', 'release'],
       open_discrepancies: [open.id],
     });
     expect(row(open.id)?.since).toBe(open.opened_at.toISOString());
-    expect(row(lost.id)).toMatchObject({ type: 'inbox', operation_id: null, row_version: 1 });
+    expect(row(lost.id)).toMatchObject({
+      type: 'inbox',
+      operation_id: null,
+      title: null,
+      allowed_actions: [],
+      row_version: 1,
+    });
     for (const id of [released, ...fine]) {
       expect(all.filter((i) => i.id === id || i.operation_id === id)).toEqual([]);
     }
@@ -1705,6 +1724,20 @@ describe('операции: список и карточка', () => {
         'VALIDATION',
       ]);
     }
+  });
+
+  test('карточка: её строки очереди и совет, те же, что в очереди; у снятой их нет', async () => {
+    const id = await seed(NEEDS_HELP);
+    await disagree(id, 'result_overdue');
+    await quarantine(id);
+    const other = await seed(NEEDS_HELP);
+    const { problems } = await card(id);
+    expect(problems.map((p) => p.type)).toEqual(['operation', 'discrepancy', 'inbox']);
+    expect(problems).toEqual(await queued(id));
+    expect((await card(other)).problems).toEqual(await queued(other));
+    const reply = body<{ current: Card }>(await act(olga, other, 'release', 'ждём'));
+    expect(reply.current.problems).toEqual([]);
+    expect((await card(await seed())).problems).toEqual([]);
   });
 
   test('карточка: признаки, задание, попытки, все события, действия, история', async () => {
