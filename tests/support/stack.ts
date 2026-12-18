@@ -17,7 +17,13 @@ const PG_IMAGE = 'postgres:17-alpine';
 export const EMULATOR_TOKEN = 'test-emulator-token';
 export const CALLBACK_SECRET = 'test-callback-secret';
 
-export type Proc = { pid: number; kill(signal: NodeJS.Signals): Promise<void> };
+export type Proc = {
+  pid: number;
+  alive(): boolean;
+  /** Everything the process has logged lately. */
+  output(): string;
+  kill(signal: NodeJS.Signals): Promise<void>;
+};
 
 export type Stack = {
   appDb: Pool; // runtime role, as the application sees the database
@@ -26,7 +32,8 @@ export type Stack = {
   apiUrl: string;
   emulatorUrl: string;
   workerUrl: string | null;
-  spawnWorker(): Promise<Proc>;
+  /** The delivery loop is off unless `env` says SCHEDULES=on. */
+  spawnWorker(env?: Record<string, string>): Promise<Proc>;
   /** What the api process has logged. */
   apiOutput(): string;
   /** The main emulator process: its id, whether it still runs, and what it has logged. */
@@ -101,6 +108,13 @@ class Child {
   }
 }
 
+const asProc = (c: Child): Proc => ({
+  pid: c.proc.pid as number,
+  alive: () => c.alive,
+  output: () => c.output.join(''),
+  kill: (signal) => c.kill(signal),
+});
+
 const live = new Set<Child>();
 process.on('exit', () => {
   for (const c of live) if (c.alive) c.proc.kill('SIGKILL');
@@ -168,17 +182,15 @@ export async function startStack(
     const apiUrl = `http://127.0.0.1:${apiPort}`;
     const emulatorUrl = `http://127.0.0.1:${emulatorPort}`;
     const commonEnv = { HOST: '127.0.0.1', SCHEDULES: 'off' };
+    const appEnv = {
+      ...commonEnv,
+      DATABASE_URL: appRuntimeUrl,
+      EMULATOR_URL: emulatorUrl,
+      EMULATOR_TOKEN,
+      CALLBACK_SECRET,
+    };
 
-    const apiChild = launch(
-      'apps/api/src/main.ts',
-      {
-        ...commonEnv,
-        PORT: String(apiPort),
-        DATABASE_URL: appRuntimeUrl,
-        EMULATOR_URL: emulatorUrl,
-      },
-      'api',
-    );
+    const apiChild = launch('apps/api/src/main.ts', { ...appEnv, PORT: String(apiPort) }, 'api');
     children.push(apiChild);
 
     const startEmu = (port = emulatorPort, env: Record<string, string> = {}) => {
@@ -219,23 +231,18 @@ export async function startStack(
         return spawnedWorkers.at(-1)?.url ?? null;
       },
       apiOutput: () => apiChild.output.join(''),
-      async spawnWorker() {
+      async spawnWorker(env) {
         const port = await freePort();
         const url = `http://127.0.0.1:${port}`;
         const c = launch(
           'apps/api/src/worker.ts',
-          {
-            ...commonEnv,
-            WORKER_PORT: String(port),
-            DATABASE_URL: appRuntimeUrl,
-            EMULATOR_URL: emulatorUrl,
-          },
+          { ...appEnv, WORKER_PORT: String(port), ...env },
           'worker',
         );
         children.push(c);
         await waitLive(url, c);
         spawnedWorkers.push({ url });
-        return { pid: c.proc.pid as number, kill: (signal) => c.kill(signal) };
+        return asProc(c);
       },
       emulatorProcess() {
         return {
@@ -257,7 +264,7 @@ export async function startStack(
         const url = `http://127.0.0.1:${port}`;
         const c = startEmu(port, env);
         await waitLive(url, c);
-        return { url, pid: c.proc.pid as number, kill: (signal) => c.kill(signal) };
+        return { url, ...asProc(c) };
       },
       async stopDb(which) {
         await run('docker', ['stop', '-t', '2', pgOf(which).getId()]);

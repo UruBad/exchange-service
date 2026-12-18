@@ -7,6 +7,7 @@ export type Actor =
 /** Every event the history may hold. `reason` says in words what happened. */
 export type AuditEvent =
   | 'task_created'
+  | 'delivery_changed'
   | 'fact_applied'
   | 'fact_stale'
   | 'fact_conflict'

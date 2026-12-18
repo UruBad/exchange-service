@@ -7,4 +7,4 @@ const config = loadConfig();
 const app = await NestFactory.create(WorkerModule, { logger: ['error', 'warn'] });
 app.enableShutdownHooks();
 await app.listen(config.workerPort, config.host);
-console.log(JSON.stringify({ msg: 'worker idle', port: config.workerPort }));
+console.log(JSON.stringify({ msg: 'worker listening', port: config.workerPort }));
