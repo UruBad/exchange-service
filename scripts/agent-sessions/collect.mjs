@@ -26,7 +26,7 @@ export function localIso(utc) {
 function readLog(file) {
   const log = {
     file, unparsed: 0, first: null, last: null, title: null, turnMs: null, apiErrors: 0,
-    versions: new Set(), models: new Set(), usage: new Map(), tools: new Map(), results: new Map(),
+    versions: new Set(), models: new Set(), usage: new Map(), tools: new Map(), results: new Map(), notified: new Map(),
   };
   for (const line of readFileSync(file, 'utf8').split('\n')) {
     if (!line.trim()) continue;
@@ -38,6 +38,10 @@ function readLog(file) {
     }
     if (row.version) log.versions.add(row.version);
     if (row.type === 'ai-title' && row.aiTitle) log.title = row.aiTitle;
+    if (row.type === 'queue-operation' && typeof row.content === 'string') {
+      const m = /^<task-notification>\s*<task-id>([^<]+)<\/task-id>[\s\S]*?<status>([^<]+)<\/status>/.exec(row.content);
+      if (m) log.notified.set(m[1], m[2]);
+    }
     if (row.type === 'system' && row.subtype === 'turn_duration') log.turnMs = (log.turnMs ?? 0) + (row.durationMs ?? 0);
     if (row.type === 'assistant') {
       // '<synthetic>' rows are written by the client (e.g. API errors), not by a model.
@@ -138,6 +142,8 @@ export function collectRegistry({ logDirs, commits = null } = {}) {
       if (info?.agentId && info.status) statusByAgent.set(info.agentId, info.status);
     }
   }
+  // A background agent reports its end in a notification, after the 'async_launched' result.
+  for (const e of entries) for (const [id, status] of e.log.notified) statusByAgent.set(id, status);
   const linked = new Set();
   const sessions = entries.map((e) => {
     const base = { id: e.id, kind: e.kind, parent_id: null, root_session_id: e.root, log_file: relative(e.dir, e.file) };

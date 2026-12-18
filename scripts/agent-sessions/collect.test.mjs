@@ -143,3 +143,17 @@ test('CLI refuses to write inside the log directory', () => {
   assert.notEqual(spawnSync(process.execPath, [cli, '--logs', logs, '--out', out]).status, 0);
   assert.equal(existsSync(out), false);
 });
+
+test('the outcome of a background subagent comes from its task notification', () => {
+  const logs = fixture();
+  const note = (id, status) => ({
+    type: 'queue-operation', operation: 'enqueue', timestamp: at(7), sessionId: S1,
+    content: `<task-notification>\n<task-id>${id}</task-id>\n<tool-use-id>x</tool-use-id>\n<status>${status}</status>\n</task-notification>`,
+  });
+  writeFileSync(join(logs, `${S1}.jsonl`), jsonl([
+    assistant(3, 'm1', toolUse('t-ok', 'Agent'), { output_tokens: 5 }),
+    toolResult(4, 't-ok', false, { agentId: 'aaa', status: 'async_launched' }),
+    note('aaa', 'failed'),
+  ]));
+  assert.equal(byId(collectRegistry({ logDirs: [logs] }), 'aaa').outcome, 'failed');
+});
