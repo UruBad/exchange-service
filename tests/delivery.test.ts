@@ -399,6 +399,8 @@ describe('отказ без повтора', () => {
     await refusedAs(id, 'needs_help', 'permanent_error', String(code));
   });
 
+  /** Valid JSON that JSON.stringify cannot write back: it runs out of stack. */
+  const DEEP = '['.repeat(30_000) + ']'.repeat(30_000);
   const big = (id: string, size: number) => factBody(id).padEnd(size, ' ');
   test.each<[string, number, (id: string) => string | Buffer]>([
     ['не JSON', 200, () => '<html>ok</html>'],
@@ -411,12 +413,26 @@ describe('отказ без повтора', () => {
     ['422 без message', 422, () => '{"code":"X"}'],
     ['422 с U+0000', 422, () => JSON.stringify({ code: 'X', message: 'a\0' })],
     ['422 больше 64 КБ', 422, () => '{"code":"X","message":"y"}'.padEnd(64 * 1024 + 1)],
+    ['глубокая вложенность', 202, () => DEEP],
+    ['годный факт с глубоким полем', 202, (id) => factBody(id, { x: '@' }).replace('"@"', DEEP)],
+    ['422 с глубоким полем', 422, () => `{"code":"X","message":"y","x":${DEEP}}`],
   ])('неразборчиво: %s', async (_name, code, body) => {
     const { operation: id } = await create();
     gateway.handle((call) => call.answer(code, body(id)));
     expect(await deliver()).toBe('sent');
     await refusedAs(id, 'needs_help', 'unreadable', String(code));
     expect(gateway.calls).toHaveLength(1);
+  });
+
+  test.each([
+    [503, 'retry_wait', 'transient_error'],
+    [403, 'needs_help', 'permanent_error'],
+  ])('%i с глубокой вложенностью: решает код ответа', async (code, delivery, outcome) => {
+    const { operation: id } = await create();
+    gateway.handle((call) => call.answer(code, DEEP));
+    await deliver();
+    expect((await operation(id)).delivery).toBe(delivery);
+    expect(await attempts(id)).toMatchObject([{ outcome, code: String(code) }]);
   });
 
   test('ровно 64 КБ читается', async () => {
@@ -430,6 +446,14 @@ describe('отказ без повтора', () => {
     ['в годном ответе', 202, (id) => factBody(id, { echo: EMULATOR_TOKEN })],
     ['в отказе', 422, () => JSON.stringify({ code: 'X', message: `Токен ${EMULATOR_TOKEN}` })],
     ['записан через \\u', 202, (id) => factBody(id, { echo: '@' }).replace('@', escapedToken)],
+    ['весь через \\u', 202, (id) => factBody(id, { echo: '@' }).replace('@', fullyEscaped)],
+    [
+      'обоими способами',
+      202,
+      () => JSON.stringify([EMULATOR_TOKEN, '@']).replace('@', escapedToken),
+    ],
+    ['через \\u, ответ оборван', 202, () => `{"echo":"${escapedToken}`],
+    ['через \\u, больше 64 КБ', 202, () => `{"echo":"${escapedToken}"}`.padEnd(64 * 1024 + 1)],
   ])('в ответе наш токен, %s: неразборчиво, хранится со звёздочками', async (_n, code, body) => {
     const { operation: id } = await create();
     gateway.handle((call) => call.answer(code, body(id)));
@@ -437,7 +461,8 @@ describe('отказ без повтора', () => {
     await refusedAs(id, 'needs_help', 'unreadable', String(code));
     const [{ response_excerpt: excerpt }] = await attempts(id);
     expect(excerpt).toContain('***');
-    expect(excerpt).not.toContain(escapedToken);
+    expect(excerpt).not.toContain(EMULATOR_TOKEN.slice(1)); // what both ways of writing share
+    expect(excerpt).not.toContain(fullyEscaped);
     expect(await dump()).not.toContain(EMULATOR_TOKEN);
   });
 
@@ -452,6 +477,10 @@ describe('отказ без повтора', () => {
 
   /** The first letter written as \u0074: the same JSON value in other characters. */
   const escapedToken = `\\u${EMULATOR_TOKEN.charCodeAt(0).toString(16).padStart(4, '0')}${EMULATOR_TOKEN.slice(1)}`;
+  const fullyEscaped = Array.from(
+    EMULATOR_TOKEN,
+    (c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`,
+  ).join('');
   const dump = async () =>
     (
       await stack.appOwnerDb.query(
@@ -460,6 +489,13 @@ describe('отказ без повтора', () => {
              || (SELECT string_agg(o::text, '') FROM operations o) AS dump`,
       )
     ).rows[0].dump;
+
+  test('косая черта в токене: в ответе она бывает записана как \\/', async () => {
+    const { operation: id } = await create();
+    gateway.handle((call) => call.answer(503, String.raw`Bearer a/b, "a\/b", "\u0061\u002Fb"`));
+    await deliver({ token: 'a/b' });
+    expect(await attempts(id)).toMatchObject([{ response_excerpt: 'Bearer ***, "***", "***"' }]);
+  });
 
   test('отрывок ответа: до 500 символов, без U+0000, без половин символа и без токена', async () => {
     const tail = `😀\0\x01"${EMULATOR_TOKEN}"`;
@@ -620,8 +656,9 @@ describe('процесс worker', () => {
     const { operation: id } = await create();
     const worker = await stack.spawnWorker({ ...LOOP, SCHEDULES: 'off' });
     const probe = await stack.spawnWorker({ ...LOOP, EMULATOR_URL: gateway.url });
-    await expect.poll(async () => (await attempts(id)).length).toBe(1);
-    expect(gateway.calls).toHaveLength(1);
+    // the attempt is recorded before its request arrives, so wait for the request
+    await expect.poll(() => gateway.calls.length).toBe(1);
+    expect(await attempts(id)).toHaveLength(1);
     expect(worker.output()).not.toContain('"msg":"delivery');
     await Promise.all([worker.kill('SIGTERM'), probe.kill('SIGTERM')]);
   });

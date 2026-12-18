@@ -1,5 +1,7 @@
+import { setMaxListeners } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
+  type BeforeApplicationShutdown,
   Body,
   Controller,
   Get,
@@ -23,12 +25,21 @@ type Response = {
 };
 
 @Controller('operations')
-export class OperationsController {
+export class OperationsController implements BeforeApplicationShutdown {
+  private readonly stopping = new AbortController();
+
   constructor(
     @Inject(OperationsService) private readonly operations: OperationsService,
     @Inject(Executor) private readonly executor: Executor,
     @Inject(FailureModes) private readonly modes: FailureModes,
-  ) {}
+  ) {
+    setMaxListeners(0, this.stopping.signal); // one for every answer held back
+  }
+
+  /** Answers held back by a failure mode go out at once: the server waits for them to finish. */
+  beforeApplicationShutdown() {
+    this.stopping.abort();
+  }
 
   /**
    * The failure modes begin after the operation has been accepted and committed: they spoil the
@@ -41,7 +52,7 @@ export class OperationsController {
     if (lost) await this.executor.finish(operation.operation_id);
     const malformed = !lost && (await this.modes.take('malformed_response'));
     const held = await this.modes.take('hold_response');
-    if (held) await sleep(held.ms);
+    if (held) await sleep(held.ms, undefined, { signal: this.stopping.signal }).catch(() => {});
 
     if (lost) res.socket?.destroy();
     else if (malformed) res.status(HttpStatus.OK).send('<html>accepted');

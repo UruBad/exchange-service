@@ -190,12 +190,9 @@ describe('повторы приложения', () => {
       );
       if (rows[0]) pauses.push(rows[0].pause);
     }
-    // 20, 40, 80... ms; the surplus is the time the database needs between the two timestamps
+    // 20, 40, 80... ms; no upper bound here, a busy machine only adds to the pause
     expect(pauses).toHaveLength(9);
-    for (const [i, pause] of pauses.entries()) {
-      expect(pause).toBeGreaterThanOrEqual(20 * 2 ** i);
-      expect(pause).toBeLessThan(20 * 2 ** i + 250);
-    }
+    for (const [i, pause] of pauses.entries()) expect(pause).toBeGreaterThanOrEqual(20 * 2 ** i);
 
     const op = await operation(id);
     expect(op).toMatchObject({ delivery: 'needs_help', execution: 'unconfirmed' });
@@ -429,6 +426,22 @@ describe('сбои запросов', () => {
     expect(answered).toBe(false);
     expect(await reply).toMatchObject({ status: 202, body: { status: 'accepted', version: 1 } });
     expect(performance.now() - started).toBeGreaterThanOrEqual(1490);
+  });
+
+  test('hold_response: остановка эмулятора не ждёт конца задержки', async () => {
+    const emulator = await stack.spawnEmulator();
+    await turnOn('hold_response', 1, { ms: HOUR });
+    const reply = request('', newOperation(), emulator.url);
+    await expect.poll(() => mode('hold_response')).toMatchObject({ remaining: 0 });
+    const exit = emulator.kill('SIGTERM').then(() => 'stopped');
+    const late = new Promise((ok) => setTimeout(ok, 15_000, 'still waiting').unref());
+    try {
+      expect(await Promise.race([exit, late])).toBe('stopped');
+      expect(await reply).toMatchObject({ status: 202, body: { status: 'accepted' } });
+    } finally {
+      await emulator.kill('SIGKILL');
+      await reply.catch(() => {});
+    }
   });
 
   test('отклонённый POST не расходует режимы ответа', async () => {

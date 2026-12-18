@@ -18,16 +18,19 @@ export type SendOutcome =
 export type Trace = { code: string; excerpt: string | null };
 
 const MAX_TEXT = 500;
+const MAX_DEPTH = 100;
 
-/** `body` is undefined if the answer is too long or is not JSON. */
+/** `body` is undefined if the answer is too long, nested too deeply or is not JSON. */
 type Answer = { status: number; text: string; body: unknown; echoesToken: boolean };
 
 /** The only code that calls the external system. */
 export class ExternalClient {
   private readonly base: string;
+  private readonly tokenPattern: RegExp;
 
   constructor(private readonly cfg: { url: string; token: string; timeoutMs: number }) {
     this.base = cfg.url.replace(/\/+$/, '');
+    this.tokenPattern = inAnyJsonForm(cfg.token);
   }
 
   /** Never throws: every failure of the exchange is an outcome. */
@@ -112,23 +115,39 @@ export class ExternalClient {
   }
 
   private read(status: number, bytes: Buffer): Answer {
-    const raw = bytes.toString('utf8');
-    const body = bytes.length <= MAX_BODY_BYTES ? parseJson(bytes) : undefined;
-    // JSON may write any character as an escape, so the token is looked for in the values too
-    const decoded = JSON.stringify(body) ?? '';
-    const escaped = !raw.includes(this.cfg.token) && decoded.includes(this.cfg.token);
-    const text = escaped ? decoded : raw;
-    return { status, text, body, echoesToken: text.includes(this.cfg.token) };
+    const text = bytes.toString('utf8');
+    const parsed = bytes.length <= MAX_BODY_BYTES ? parseJson(bytes) : undefined;
+    const body = isDeeperThan(MAX_DEPTH, parsed) ? undefined : parsed;
+    return { status, text, body, echoesToken: text.search(this.tokenPattern) >= 0 };
   }
 
   /** Text of the other side in a form PostgreSQL can keep, without our token if it is echoed. */
   private storable(text: string): string {
     const start = text
-      .replaceAll(this.cfg.token, '***')
+      .replaceAll(this.tokenPattern, '***')
       .replaceAll('\0', '\uFFFD')
       .slice(0, MAX_TEXT);
     return Buffer.from(start).toString(); // replaces a surrogate pair cut in half
   }
+}
+
+/**
+ * JSON may write any character as \uXXXX, and a slash as \/ too. The pattern works on the raw
+ * text, so it also finds the token in an answer that is cut off or is not JSON at all.
+ */
+function inAnyJsonForm(token: string): RegExp {
+  const forms = Array.from(token, (char) => {
+    const hex = char.charCodeAt(0).toString(16).padStart(2, '0');
+    const escaped = `\\\\u00(?i:${hex})`;
+    return `(?:${char === '/' ? '\\\\?' : ''}\\x${hex}|${escaped})`;
+  });
+  return new RegExp(forms.join(''), 'g');
+}
+
+/** Never goes deeper than the limit itself, so no answer can exhaust the stack. */
+function isDeeperThan(limit: number, value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  return limit === 0 || Object.values(value).some((inner) => isDeeperThan(limit - 1, inner));
 }
 
 /** fetch hides the network error in `cause`; its message is not kept, only the code. */
