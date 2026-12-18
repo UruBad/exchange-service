@@ -1,0 +1,250 @@
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
+import { createServer } from 'node:net';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { Pool } from 'pg';
+import { migrate as migrateApp } from '../../apps/api/src/db/migrate.js';
+import { migrate as migrateEmulator } from '../../apps/emulator/src/db/migrate.js';
+
+const run = promisify(execFile);
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const PG_IMAGE = 'postgres:17-alpine';
+
+export type Proc = { pid: number; kill(signal: NodeJS.Signals): Promise<void> };
+
+export type Stack = {
+  appDb: Pool; // runtime role, as the application sees the database
+  appOwnerDb: Pool; // owner role, for test set-up and direct schema checks
+  emulatorDb: Pool;
+  apiUrl: string;
+  emulatorUrl: string;
+  workerUrl: string | null;
+  spawnWorker(): Promise<Proc>;
+  killEmulator(): Promise<void>;
+  startEmulator(): Promise<void>;
+  /** Stops the container without removing it; the data and the host port are kept. */
+  stopDb(which: 'app' | 'emulator'): Promise<void>;
+  startDb(which: 'app' | 'emulator'): Promise<void>;
+  stop(): Promise<void>;
+};
+
+async function freePort(): Promise<number> {
+  return new Promise((ok, fail) => {
+    const srv = createServer();
+    srv.once('error', fail);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => ok(port));
+    });
+  });
+}
+
+async function startPg(user: string, password: string, db: string) {
+  const hostPort = await freePort();
+  const container = await new PostgreSqlContainer(PG_IMAGE)
+    .withUsername(user)
+    .withPassword(password)
+    .withDatabase(db)
+    .withExposedPorts({ container: 5432, host: hostPort })
+    .start();
+  return { container, hostPort };
+}
+
+function pgUrl(user: string, password: string, port: number, db: string) {
+  return `postgres://${user}:${password}@127.0.0.1:${port}/${db}`;
+}
+
+function makePool(url: string): Pool {
+  const pool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 3000 });
+  pool.on('error', () => {}); // idle clients die when a container is stopped on purpose
+  return pool;
+}
+
+class Child {
+  readonly output: string[] = [];
+  private exited: Promise<void>;
+  constructor(
+    readonly proc: ChildProcess,
+    label: string,
+  ) {
+    const keep = (b: Buffer) => {
+      this.output.push(b.toString());
+      if (this.output.length > 200) this.output.shift();
+    };
+    proc.stdout?.on('data', keep);
+    proc.stderr?.on('data', keep);
+    this.exited = new Promise((ok) => proc.once('exit', () => ok()));
+    this.label = label;
+  }
+  label: string;
+  get alive() {
+    return this.proc.exitCode === null && this.proc.signalCode === null;
+  }
+  async kill(signal: NodeJS.Signals) {
+    if (this.alive) this.proc.kill(signal);
+    await this.exited;
+  }
+}
+
+const live = new Set<Child>();
+process.on('exit', () => {
+  for (const c of live) if (c.alive) c.proc.kill('SIGKILL');
+});
+
+function launch(file: string, env: Record<string, string>, label: string): Child {
+  const proc = spawn(process.execPath, ['--import', 'tsx', file], {
+    cwd: root,
+    env: { ...process.env, NODE_ENV: 'test', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const child = new Child(proc, label);
+  live.add(child);
+  proc.once('exit', () => live.delete(child));
+  return child;
+}
+
+async function waitLive(url: string, child: Child, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!child.alive) throw new Error(`${child.label} exited early:\n${child.output.join('')}`);
+    try {
+      const res = await fetch(`${url}/health/live`);
+      if (res.ok) return;
+    } catch {
+      // not listening yet
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`${child.label} did not become live:\n${child.output.join('')}`);
+}
+
+export async function startStack(opts: { emulator?: boolean } = {}): Promise<Stack> {
+  const withEmulator = opts.emulator ?? true;
+  const [app, emu] = await Promise.all([
+    startPg('app_owner', 'app_owner', 'app'),
+    startPg('emulator', 'emulator', 'emulator'),
+  ]);
+  const containers: StartedPostgreSqlContainer[] = [app.container, emu.container];
+  const children: Child[] = [];
+  const pools: Pool[] = [];
+  const cleanup = async () => {
+    await Promise.all(children.map((c) => c.kill('SIGKILL')));
+    await Promise.all(pools.map((p) => p.end().catch(() => {})));
+    await Promise.all(containers.map((c) => c.stop().catch(() => {})));
+  };
+
+  try {
+    const appOwnerUrl = pgUrl('app_owner', 'app_owner', app.hostPort, 'app');
+    const appRuntimeUrl = pgUrl('app_runtime', 'app_runtime', app.hostPort, 'app');
+    const emuUrl = pgUrl('emulator', 'emulator', emu.hostPort, 'emulator');
+
+    await migrateApp(appOwnerUrl, resolve(root, 'apps/api/migrations'));
+    await migrateEmulator(emuUrl, resolve(root, 'apps/emulator/migrations'));
+
+    const appDb = makePool(appRuntimeUrl);
+    const appOwnerDb = makePool(appOwnerUrl);
+    const emulatorDb = makePool(emuUrl);
+    pools.push(appDb, appOwnerDb, emulatorDb);
+
+    const [apiPort, emulatorPort] = await Promise.all([freePort(), freePort()]);
+    const apiUrl = `http://127.0.0.1:${apiPort}`;
+    const emulatorUrl = `http://127.0.0.1:${emulatorPort}`;
+    const commonEnv = { HOST: '127.0.0.1', SCHEDULES: 'off' };
+
+    const apiChild = launch(
+      'apps/api/src/main.ts',
+      {
+        ...commonEnv,
+        PORT: String(apiPort),
+        DATABASE_URL: appRuntimeUrl,
+        EMULATOR_URL: emulatorUrl,
+      },
+      'api',
+    );
+    children.push(apiChild);
+
+    const startEmu = () => {
+      const c = launch(
+        'apps/emulator/src/main.ts',
+        { ...commonEnv, PORT: String(emulatorPort), DATABASE_URL: emuUrl },
+        'emulator',
+      );
+      children.push(c);
+      return c;
+    };
+    let emuChild: Child | null = withEmulator ? startEmu() : null;
+
+    await Promise.all([
+      waitLive(apiUrl, apiChild),
+      emuChild ? waitLive(emulatorUrl, emuChild) : null,
+    ]);
+
+    const spawnedWorkers: { url: string }[] = [];
+    const pgOf = (which: 'app' | 'emulator') => (which === 'app' ? app.container : emu.container);
+
+    return {
+      appDb,
+      appOwnerDb,
+      emulatorDb,
+      apiUrl,
+      emulatorUrl,
+      get workerUrl() {
+        return spawnedWorkers.at(-1)?.url ?? null;
+      },
+      async spawnWorker() {
+        const port = await freePort();
+        const url = `http://127.0.0.1:${port}`;
+        const c = launch(
+          'apps/api/src/worker.ts',
+          {
+            ...commonEnv,
+            WORKER_PORT: String(port),
+            DATABASE_URL: appRuntimeUrl,
+            EMULATOR_URL: emulatorUrl,
+          },
+          'worker',
+        );
+        children.push(c);
+        await waitLive(url, c);
+        spawnedWorkers.push({ url });
+        return { pid: c.proc.pid as number, kill: (signal) => c.kill(signal) };
+      },
+      async killEmulator() {
+        if (emuChild) await emuChild.kill('SIGKILL');
+      },
+      async startEmulator() {
+        if (emuChild?.alive) return;
+        emuChild = startEmu();
+        await waitLive(emulatorUrl, emuChild);
+      },
+      async stopDb(which) {
+        await run('docker', ['stop', '-t', '2', pgOf(which).getId()]);
+      },
+      async startDb(which) {
+        await run('docker', ['start', pgOf(which).getId()]);
+        const url = which === 'app' ? appOwnerUrl : emuUrl;
+        const deadline = Date.now() + 60_000;
+        for (;;) {
+          const probe = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
+          probe.on('error', () => {});
+          try {
+            await probe.query('select 1');
+            return;
+          } catch (err) {
+            if (Date.now() > deadline) throw err;
+            await new Promise((r) => setTimeout(r, 300));
+          } finally {
+            await probe.end().catch(() => {});
+          }
+        }
+      },
+      stop: cleanup,
+    } satisfies Stack;
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}

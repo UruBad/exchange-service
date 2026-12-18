@@ -1,0 +1,117 @@
+# One command: docker compose up --build --wait
+# Demonstration credentials only. Ports are bound to 127.0.0.1.
+name: exchange-service
+
+x-app: &app
+  build: .
+  image: exchange-service:local
+
+services:
+  app-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app_owner
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:-app_owner}
+      POSTGRES_DB: app
+    ports: ["127.0.0.1:55432:5432"]
+    volumes: [app-db-data:/var/lib/postgresql/data]
+    networks: [app-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_owner -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  emulator-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: emulator
+      POSTGRES_PASSWORD: ${EMULATOR_DB_PASSWORD:-emulator}
+      POSTGRES_DB: emulator
+    ports: ["127.0.0.1:55433:5432"]
+    volumes: [emulator-db-data:/var/lib/postgresql/data]
+    networks: [emulator-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U emulator -d emulator"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate-app:
+    <<: *app
+    command: ["node", "apps/api/dist/migrate-cli.js"]
+    environment:
+      OWNER_DATABASE_URL: postgres://app_owner:${APP_DB_PASSWORD:-app_owner}@app-db:5432/app
+    depends_on:
+      app-db: { condition: service_healthy }
+    networks: [app-net]
+    restart: "no"
+
+  migrate-emulator:
+    <<: *app
+    command: ["node", "apps/emulator/dist/migrate-cli.js"]
+    environment:
+      OWNER_DATABASE_URL: postgres://emulator:${EMULATOR_DB_PASSWORD:-emulator}@emulator-db:5432/emulator
+    depends_on:
+      emulator-db: { condition: service_healthy }
+    networks: [emulator-net]
+    restart: "no"
+
+  api:
+    <<: *app
+    command: ["node", "apps/api/dist/main.js"]
+    environment: &api-env
+      HOST: 0.0.0.0
+      PORT: "3100"
+      WORKER_PORT: "3101"
+      DATABASE_URL: postgres://app_runtime:app_runtime@app-db:5432/app
+      EMULATOR_URL: http://emulator:3200
+      WEB_DIR: /app/apps/web/dist
+    ports: ["127.0.0.1:3100:3100"]
+    depends_on:
+      migrate-app: { condition: service_completed_successfully }
+    networks: [app-net, link-net]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3100/health/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    <<: *app
+    command: ["node", "apps/api/dist/worker.js"]
+    environment: *api-env
+    depends_on:
+      migrate-app: { condition: service_completed_successfully }
+    networks: [app-net, link-net]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3101/health/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  emulator:
+    <<: *app
+    command: ["node", "apps/emulator/dist/main.js"]
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3200"
+      DATABASE_URL: postgres://emulator:${EMULATOR_DB_PASSWORD:-emulator}@emulator-db:5432/emulator
+    ports: ["127.0.0.1:3200:3200"]
+    depends_on:
+      migrate-emulator: { condition: service_completed_successfully }
+    networks: [emulator-net, link-net]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3200/health/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+networks:
+  app-net:
+  emulator-net:
+  link-net:
+
+volumes:
+  app-db-data:
+  emulator-db-data:

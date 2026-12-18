@@ -1,0 +1,33 @@
+{
+  "name": "exchange-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "apps/api",
+    "apps/emulator",
+    "apps/web"
+  ],
+  "scripts": {
+    "lint": "biome check .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:scripts": "node --test scripts/agent-sessions/collect.test.mjs",
+    "check": "npm run lint && npm run typecheck && npm run test && npm run test:scripts",
+    "build": "npm run build -w apps/api -w apps/emulator -w apps/web"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@testcontainers/postgresql": "12.2.3",
+    "@types/node": "26.6.12",
+    "@types/pg": "8.23.1",
+    "pg": "8.23.1",
+    "testcontainers": "12.2.3",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}
