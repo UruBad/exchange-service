@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { type Client, loginAs } from './support/client.js';
 import { exchangeOf, HOUR, type Ids } from './support/exchange.js';
@@ -70,6 +71,14 @@ async function expectInFlight(id: string) {
 }
 
 const outcomes = async (ids: Ids) => (await attempts(ids.operation)).map((a) => a.outcome);
+
+const newTask = () => ({
+  idempotency_key: randomUUID(),
+  title: 'Осмотр узла',
+  object_code: 'OBJ-1001',
+  instructions: 'Проверить давление',
+  confirm_similar: true,
+});
 
 const executedOnce = async ({ task, operation: id }: Ids, posts: number) => {
   expect(await received(task)).toMatchObject([
@@ -162,30 +171,78 @@ test('T-18b: SIGKILL эмулятора после исполнения, до о
 describe('SIGKILL api', () => {
   afterEach(() => stack.startApi());
 
-  test('сразу после 201: задание на месте целиком и исполнено один раз', async () => {
-    const ids = await create();
-    const { pid } = stack.apiProcess();
-    await stack.killApi();
-    expect(stack.apiProcess().alive).toBe(false);
+  /** The task is there with all its parts and has not been sent yet. */
+  async function createdWhole(task: string): Promise<Ids> {
     const { rows } = await stack.appOwnerDb.query(
       `SELECT o.id, o.delivery, b.attempts_in_cycle,
               (SELECT array_agg(action) FROM audit_log l WHERE l.operation_id = o.id) AS history
-       FROM tasks t JOIN operations o ON o.task_id = t.id JOIN outbox b ON b.operation_id = o.id
-       WHERE t.id = $1`,
-      [ids.task],
+       FROM tasks t LEFT JOIN operations o ON o.task_id = t.id
+       LEFT JOIN outbox b ON b.operation_id = o.id WHERE t.id = $1`,
+      [task],
     );
     expect(rows).toEqual([
       {
-        id: ids.operation,
+        id: expect.any(String),
         delivery: 'pending',
         attempts_in_cycle: 0,
         history: ['task_created'],
       },
     ]);
+    return { task, operation: rows[0].id };
+  }
+
+  test('сразу после 201: задание на месте целиком и исполнено один раз', async () => {
+    const { pid } = stack.apiProcess();
+    const reply = await anna.post('/api/tasks', newTask());
+    await stack.killApi(); // nothing in between: a late write must not get the time to finish
+    expect(stack.apiProcess().alive).toBe(false);
+    expect(reply.status).toBe(201);
+    const ids = await createdWhole((reply.body as { id: string }).id);
 
     await stack.startApi();
     expect(stack.apiProcess().pid).not.toBe(pid);
     expect((await view(ids.task)).status.text).toBe('Отправляем');
+    await startWorker();
+    await confirmed(ids.task);
+    await executedOnce(ids, 1);
+  });
+
+  test('до фиксации: ответа 201 нет, повтор с тем же ключом даёт одно задание', async () => {
+    const LOCK = 9001;
+    const input = newTask();
+    // the commit of anything that has put a row into the queue waits for the lock of the test
+    await stack.appOwnerDb.query(`
+      CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN PERFORM pg_advisory_xact_lock_shared(${LOCK}); RETURN NULL; END $$;
+      CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON outbox
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_commit()`);
+    const tx = await stack.appOwnerDb.connect();
+    try {
+      await tx.query('SELECT pg_advisory_lock($1)', [LOCK]);
+      const reply = anna.post('/api/tasks', input).then(
+        (r) => r.status,
+        () => 'connection lost',
+      );
+      await applicationIsBlocked(stack.appOwnerDb);
+      expect(await Promise.race([reply, sleep(500, 'no answer yet')])).toBe('no answer yet');
+      await stack.killApi();
+      expect(await reply).toBe('connection lost');
+    } finally {
+      await tx.query('SELECT pg_advisory_unlock_all()');
+      tx.release();
+      await stack.appOwnerDb.query('DROP FUNCTION slow_commit CASCADE');
+    }
+
+    await stack.startApi();
+    // 200 if the commit went through without the process that asked for it
+    const again = await anna.post('/api/tasks', input);
+    expect([200, 201]).toContain(again.status);
+    const ids = await createdWhole((again.body as { id: string }).id);
+    const { rows } = await stack.appOwnerDb.query(
+      'SELECT id FROM tasks WHERE idempotency_key = $1',
+      [input.idempotency_key],
+    );
+    expect(rows).toEqual([{ id: ids.task }]);
     await startWorker();
     await confirmed(ids.task);
     await executedOnce(ids, 1);
@@ -269,9 +326,10 @@ describe('SIGKILL api', () => {
 
 test('БД приложения пропала во время отправки: 503, затем работа теми же процессами', async () => {
   const TASKS = 60;
+  const SENDERS = 4;
   const ids = await Promise.all(Array.from({ length: TASKS }, () => create()));
   await turnOn('hold_response', null, { ms: 300 }); // every sender is in the middle of an exchange
-  const worker = await startWorker({ WORKER_PARALLEL: '4' });
+  const worker = await startWorker({ WORKER_PARALLEL: String(SENDERS) });
   const apiPid = stack.apiProcess().pid;
   const emulatorPid = stack.emulatorProcess().pid;
   const operations = ids.map((i) => i.operation);
@@ -287,15 +345,27 @@ test('БД приложения пропала во время отправки:
                                AND a.outcome IN ('in_flight', 'abandoned'))`;
   await expect.poll(succeeded, { timeout: 20_000 }).toBeGreaterThanOrEqual(5);
 
-  const input = {
-    idempotency_key: randomUUID(),
-    title: 'Во время сбоя',
-    object_code: 'OBJ-1001',
-    instructions: 'Проверить давление',
-    confirm_similar: true,
-  };
+  const input = newTask();
+  const tx = await stack.appOwnerDb.connect();
+  tx.on('error', () => {}); // this connection is lost on purpose as well
   let before = 0;
   try {
+    // Sent, not yet answered and not yet confirmed: the answer and the callback are to come, and
+    // both the worker and the api will be inside a transaction, waiting for this row.
+    const lockOneInFlight = async () => {
+      await tx.query('ROLLBACK');
+      await tx.query('BEGIN');
+      const { rows } = await tx.query(
+        `SELECT id FROM operations o WHERE id = ANY($1) AND delivery = 'pending'
+           AND EXISTS (SELECT FROM delivery_attempts a
+                       WHERE a.operation_id = o.id AND a.outcome = 'in_flight')
+         LIMIT 1 FOR UPDATE SKIP LOCKED`,
+        [operations],
+      );
+      return rows.length;
+    };
+    await expect.poll(lockOneInFlight, { interval: 20 }).toBe(1);
+    await applicationIsBlocked(stack.appOwnerDb, 2);
     before = await succeeded();
     await stack.stopDb('app');
     expect((await anna.get('/api/tasks')).status).toBe(503);
@@ -304,8 +374,12 @@ test('БД приложения пропала во время отправки:
       expect((await fetch(`${url}/health/ready`)).status).toBe(503);
       expect((await fetch(`${url}/health/live`)).status).toBe(200);
     }
-    await expect.poll(() => worker.output()).toContain('"msg":"delivery step failed"');
+    // Until every sender has met the outage: one that gave up would have failed only once, so with
+    // this many failures none could have slept through it and finished the work for the others.
+    const failures = () => worker.output().match(/"msg":"delivery step failed"/g)?.length;
+    await expect.poll(failures).toBeGreaterThanOrEqual(SENDERS);
   } finally {
+    tx.release(true);
     await stack.startDb('app');
   }
   expect(before).toBeLessThan(TASKS);
