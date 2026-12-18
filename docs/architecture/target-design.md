@@ -41,13 +41,13 @@ flowchart LR
 | Таблица | Главное |
 |---|---|
 | `users`, `sessions` | роль `initiator` или `operator`; пароль scrypt |
-| `tasks` | автор, содержание (не меняется), `idempotency_key`, `content_hash`, `corrects_task_id`. Уникальны (`author_id`, `idempotency_key`) и `corrects_task_id` |
+| `tasks` | автор, содержание (не меняется), `idempotency_key`, `content_hash` (сравнение по ключу), `similarity_hash` (поиск похожих), `corrects_task_id`. Уникальны (`author_id`, `idempotency_key`) и `corrects_task_id` |
 | `operations` | одна на задание; три признака, `external_version`, результат, причина, `row_version`. `CHECK`: итог только с версией > 0 и датой подтверждения, `succeeded` только с результатом |
 | `outbox` | `operation_id`, `next_attempt_at`, `attempts_in_cycle`, `lease_token`, `lease_until` |
 | `delivery_attempts` | `attempt_id`, номер, начало, конец, исход, код, отрывок ответа |
 | `inbox_events` | каждое поступление: сырое тело, `event_id`, решение `applied` / `stale` / `duplicate` / `conflict` / `quarantined`. `applied` уникально по `event_id` |
 | `operator_actions` | команда, оператор, причина, версия до действия |
-| `audit_log` | кто, когда, почему, было, стало |
+| `audit_log` | кто, когда, почему, было, стало; объект (`entity`, `entity_id`), источник факта, `operation_id` для истории операции |
 | `discrepancies` | внешний `operation_id`, вид, отпечаток сторон, `row_version`, кем и почему закрыто. Уникально по (внешний ID, вид, отпечаток), ID обязателен |
 | `reconciliation_runs` | границы, итог, ошибка |
 
