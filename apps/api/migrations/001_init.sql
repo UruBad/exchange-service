@@ -129,7 +129,7 @@ CREATE INDEX operator_actions_target_idx ON operator_actions (target_type, targe
 
 CREATE TABLE audit_log (
   id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  at           timestamptz NOT NULL DEFAULT now(),
+  at           timestamptz NOT NULL DEFAULT clock_timestamp(),
   actor_kind   text NOT NULL CHECK (actor_kind IN ('user', 'system')),
   actor_id     uuid REFERENCES users (id),
   actor_name   text CHECK (actor_name IN ('worker', 'callback', 'reconciler')),

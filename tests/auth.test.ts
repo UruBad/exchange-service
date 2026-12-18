@@ -324,6 +324,9 @@ describe('сбой базы данных', () => {
       expect(lg.status).toBe(503);
       expect(lg.body).toMatchObject({ code: 'UNAVAILABLE' });
       expect(lg.headers.get('set-cookie')).toBeNull();
+      await expect
+        .poll(() => stack.apiOutput().match(/"msg":"database unavailable"/g))
+        .toHaveLength(2);
     } finally {
       await stack.startDb('app');
     }

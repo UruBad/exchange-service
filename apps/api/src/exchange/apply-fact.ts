@@ -55,9 +55,15 @@ function decide(op: OperationRow, version: number, theirs: Content): Disposition
   return canonical(ours) === canonical(theirs) ? 'duplicate' : 'conflict';
 }
 
+/** Rows already passed to applyFact: one read of a row serves one decision. */
+const used = new WeakSet<OperationRow>();
+
+const outdated = (op: OperationRow) =>
+  new Error(`outdated row of operation ${op.id}: lock it again`);
+
 /**
  * The only code that writes `operations.execution` (INV-3, INV-5). Call it in the transaction
- * that took `op` from lockOperation, once per lock: the row is outdated after a change.
+ * that took `op` from lockOperation, once per row: for another fact lock the operation again.
  */
 export async function applyFact(
   tx: PoolClient,
@@ -68,6 +74,8 @@ export async function applyFact(
   if (fact.operationId !== op.id) {
     throw new Error(`fact about another operation: ${fact.operationId}, locked ${op.id}`);
   }
+  if (used.has(op)) throw outdated(op);
+  used.add(op);
   const { source } = ctx;
   const system: SystemActor =
     ctx.actor.kind === 'system' ? ctx.actor : { kind: 'system', name: SYSTEM_ACTOR[source] };
@@ -177,7 +185,7 @@ export async function applyFact(
   }
 
   const settle = { operationId: op.id, actor: system, source };
-  if (applied && isFinal(after.execution)) {
+  if ((applied || disposition === 'duplicate') && isFinal(after.execution)) {
     await closeBySystem(tx, {
       ...settle,
       kind: 'result_overdue',
@@ -236,5 +244,5 @@ async function save(tx: PoolClient, op: OperationRow, next: State): Promise<void
       next.error && JSON.stringify(next.error),
     ],
   );
-  if (rowCount !== 1) throw new Error(`outdated row of operation ${op.id}: lock it again`);
+  if (rowCount !== 1) throw outdated(op);
 }

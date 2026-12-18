@@ -26,6 +26,8 @@ const fingerprint = (ours: Side, theirs: Side) =>
  * One row per external id, kind and content of the sides. Returns 'opened' for a new row and for
  * one the system had closed; a row closed by a person stays closed until the content changes.
  * Writes no history: the caller knows who acts and why.
+ * If the operation is ours, the caller must hold its lock (lockOperation) and take the decision
+ * and `ours` from the locked row: otherwise a fact applied meanwhile makes the record false.
  */
 export async function openDiscrepancy(
   tx: PoolClient,

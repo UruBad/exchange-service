@@ -27,6 +27,8 @@ export type Stack = {
   emulatorUrl: string;
   workerUrl: string | null;
   spawnWorker(): Promise<Proc>;
+  /** What the api process has logged. */
+  apiOutput(): string;
   /** The main emulator process: its id, whether it still runs, and what it has logged. */
   emulatorProcess(): { pid: number | undefined; alive: boolean; output: string };
   killEmulator(): Promise<void>;
@@ -216,6 +218,7 @@ export async function startStack(
       get workerUrl() {
         return spawnedWorkers.at(-1)?.url ?? null;
       },
+      apiOutput: () => apiChild.output.join(''),
       async spawnWorker() {
         const port = await freePort();
         const url = `http://127.0.0.1:${port}`;

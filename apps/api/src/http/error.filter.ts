@@ -40,6 +40,9 @@ export class ErrorFilter implements ExceptionFilter {
       return;
     }
     if (isDatabaseUnavailable(err)) {
+      console.error(
+        JSON.stringify({ level: 'error', msg: 'database unavailable', error: String(err) }),
+      );
       res.status(503).json({ code: 'UNAVAILABLE', message: 'Сервис временно недоступен' });
       return;
     }

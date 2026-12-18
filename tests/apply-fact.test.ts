@@ -351,7 +351,11 @@ describe('контроль', () => {
     await apply(id, 4, FAILED, 'state_query', { kind: 'user', id: operatorId });
     const [, conflict, returned] = await history(id);
     expect(conflict).toMatchObject({ actor_kind: 'user', actor_id: operatorId });
-    expect(returned).toMatchObject({ action: 'control_returned', actor_kind: 'system' });
+    expect(returned).toMatchObject({
+      action: 'control_returned',
+      actor_kind: 'system',
+      actor_name: 'reconciler',
+    });
   });
 });
 
@@ -381,6 +385,20 @@ describe('расхождения, которые закрывает систем
       before: { kind: 'result_overdue', status: 'open' },
       after: { kind: 'result_overdue', status: 'closed' },
     });
+  });
+
+  test('повтор итога тоже закрывает result_overdue, повтор промежуточного факта нет', async () => {
+    const id = await newOperation();
+    await apply(id, 2, RUNNING);
+    await ensureOpen(id, 'result_overdue');
+    expect(await apply(id, 2, RUNNING)).toBe('duplicate');
+    expect(await statusOf(id)).toBe('open');
+    const done = await newOperation();
+    await apply(done, 3, SUCCEEDED);
+    await ensureOpen(done, 'result_overdue');
+    expect(await apply(done, 3, SUCCEEDED)).toBe('duplicate');
+    expect(await statusOf(done)).toBe('closed');
+    expect(await actions(done)).toEqual(['fact_applied', 'discrepancy_closed']);
   });
 
   test.each<[FactSource, string]>([
@@ -461,6 +479,17 @@ describe('ИНВ-7: история', () => {
     );
     expect(records[1].reason).toContain('версия 2, «выполняется»');
     expect(records[2].reason).toContain('версия 4, «не выполнено», Нет доступа (E1)');
+  });
+
+  test('время записи: когда изменение сделано, а не когда началась транзакция', async () => {
+    const id = await newOperation();
+    const started = await withTx(stack.appDb, async (tx) => {
+      const { rows } = await tx.query('SELECT now() AS at, pg_sleep(0.05)');
+      await applyIn(tx, id, 1, RUNNING);
+      return rows[0].at as Date;
+    });
+    const [record] = await history(id);
+    expect(record.at.getTime()).toBeGreaterThanOrEqual(started.getTime() + 50);
   });
 
   test('то же противоречие из сверки не повторяется в истории, из других источников пишется', async () => {
@@ -599,6 +628,29 @@ describe('защита от неверного вызова', () => {
     });
     await expect(call).rejects.toThrow(/outdated/);
     expect(await history(id)).toEqual([]);
+  });
+
+  test('та же строка второй раз: ошибка, даже если первый факт ничего не записал', async () => {
+    const id = await newOperation();
+    await apply(id, 2, RUNNING);
+    const ctx = { source: 'callback', actor: ACTOR.callback } as const;
+    const firsts: [number, Content][] = [
+      [2, RUNNING],
+      [3, SUCCEEDED],
+    ];
+    for (const [version, content] of firsts) {
+      // the caller swallows the error and commits, so anything the second call wrote would stay
+      await withTx(stack.appDb, async (tx) => {
+        const op = await lockOperation(tx, id);
+        if (!op) throw new Error('operation not found');
+        await applyFact(tx, op, factOf(id, version, content), ctx);
+        const reused = applyFact(tx, op, factOf(id, 2, ACCEPTED), ctx);
+        await expect(reused).rejects.toThrow(/outdated/);
+      });
+    }
+    expect(await discrepancies(id)).toEqual([]);
+    expect(await operation(id)).toMatchObject({ execution: 'succeeded', external_version: 3 });
+    expect(await actions(id)).toEqual(['fact_applied', 'fact_applied']);
   });
 
   test('lockOperation: неизвестный, чужого вида и записанный иначе ID дают null', async () => {
