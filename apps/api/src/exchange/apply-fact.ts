@@ -52,9 +52,14 @@ function describe(
 }
 
 /** The tables of spec section 4: versions first, then content. `foreign`: about another order. */
-function decide(op: OperationRow, version: number, theirs: Content, foreign: boolean): Disposition {
+function decide(
+  op: OperationRow,
+  version: number,
+  theirs: Content,
+  { foreign, versionBefore }: { foreign: boolean; versionBefore: number },
+): Disposition {
   if (foreign) return 'conflict';
-  if (version < op.external_version) return 'stale';
+  if (version < op.external_version) return versionBefore > version ? 'conflict' : 'stale';
   if (version > op.external_version && !isFinal(op.execution)) return 'applied';
   const ours: Content = { execution: op.execution, result: op.result, error: op.error };
   return canonical(ours) === canonical(theirs) ? 'duplicate' : 'conflict';
@@ -70,7 +75,25 @@ async function knownDiscrepancies(tx: PoolClient, op: OperationRow) {
   return new Map(rows.map(({ kind, open }) => [kind, open]));
 }
 
-export type FactContext = { source: FactSource; actor: Actor };
+/** Has this run or an earlier one written the same record? */
+async function hasRecord(tx: PoolClient, op: OperationRow, event: AuditEvent, reason: string) {
+  const { rowCount } = await tx.query(
+    `SELECT 1 FROM audit_log WHERE operation_id = $1 AND action = $2 AND reason = $3
+       AND source = 'reconciliation' LIMIT 1`,
+    [op.id, event, reason],
+  );
+  return rowCount === 1;
+}
+
+export type FactContext = {
+  source: FactSource;
+  actor: Actor;
+  /**
+   * Our version before the other side was asked. If it was already higher than the answer, the
+   * answer is not late: the other side has lost state. Unknown for the ways that only bring facts.
+   */
+  versionBefore?: number;
+};
 
 /** Who acts when the system draws a conclusion from a fact, whoever has brought it. */
 export const systemActor = ({ actor, source }: FactContext): SystemActor =>
@@ -108,7 +131,10 @@ export async function applyFact(
   // The other side has another order under this id, open or closed makes no difference: whatever
   // it reports is not the outcome of ours.
   const foreign = known.has('content_mismatch');
-  const disposition = decide(op, fact.version, theirs, foreign);
+  const disposition = decide(op, fact.version, theirs, {
+    foreign,
+    versionBefore: ctx.versionBefore ?? 0,
+  });
   const applied = disposition === 'applied';
   const wasRejected = applied && op.delivery === 'rejected';
 
@@ -170,6 +196,8 @@ export async function applyFact(
   }
   if (applied) await tx.query('DELETE FROM outbox WHERE operation_id = $1', [op.id]);
 
+  // every run meets the same facts again: what brings nothing new would flood the history
+  const silent = source === 'reconciliation';
   const record = (event: AuditEvent, reason: string) =>
     writeAudit(tx, {
       actor: ctx.actor,
@@ -188,17 +216,15 @@ export async function applyFact(
       : '';
     await record('fact_applied', `Внешняя система сообщила: ${told}${note}`);
   } else if (foreign) {
-    await record(
-      'fact_not_ours',
-      `Внешняя система сообщила: ${told}. Факт не применён: под этим ID у неё другое содержание, это результат чужого поручения`,
-    );
-  } else if (disposition === 'stale') {
+    const reason = `Внешняя система сообщила: ${told}. Факт не применён: под этим ID у неё другое содержание, это результат чужого поручения`;
+    const repeated = silent && (await hasRecord(tx, op, 'fact_not_ours', reason));
+    if (!repeated) await record('fact_not_ours', reason);
+  } else if (disposition === 'stale' && !silent) {
     await record(
       'fact_stale',
       `Устаревшее сообщение внешней системы: ${told}. У нас ${ourState}, состояние не изменено`,
     );
-  } else if (disposition === 'conflict' && (opened || source !== 'reconciliation')) {
-    // reconciliation meets the same contradiction on every run; one record is enough
+  } else if (disposition === 'conflict' && (opened || !silent)) {
     const note = opened ? 'открыто расхождение «противоречие»' : 'такое расхождение уже есть';
     await record(
       'fact_conflict',

@@ -1,5 +1,5 @@
 import { type ExternalState, type Fact, parseFact, parseState } from './fact.js';
-import { isObject, isText, MAX_BODY_BYTES, parseJson } from './wire.js';
+import { isId, isObject, isText, MAX_BODY_BYTES, parseJson } from './wire.js';
 
 export type OutgoingOperation = {
   /** Never changes, whatever the number of attempts: the other side recognises a repeat by it. */
@@ -19,9 +19,23 @@ export type StateOutcome =
   | { kind: 'state'; state: ExternalState }
   | { kind: 'not_found' | 'unavailable' | 'malformed'; detail: string };
 
+/** One page of all operations of the other side; `detail` is for the operator. */
+export type PageOutcome =
+  | {
+      kind: 'page';
+      states: ExternalState[];
+      /** Items that cannot be read: what they are about is unknown. */
+      unreadable: number;
+      nextCursor: string | null;
+    }
+  | { kind: 'transient' | 'malformed' | 'refused'; detail: string };
+
 /** What the attempt keeps of the exchange: HTTP status or network error, and the answer's start. */
 export type Trace = { code: string; excerpt: string | null };
 
+const PAGE_SIZE = 500;
+/** 500 tasks with the longest texts, every character written as a JSON escape, take 13 MB. */
+const MAX_PAGE_BYTES = 16 * 1024 * 1024;
 const MAX_TEXT = 500;
 const MAX_DEPTH = 100;
 
@@ -87,6 +101,29 @@ export class ExternalClient {
     return { kind: 'malformed', detail: `Ответ внешней системы не разобрать (${status})` };
   }
 
+  /** Never throws either, not even when `signal` stops it: the caller knows that it did. */
+  async listOperations(cursor: string | null, signal?: AbortSignal): Promise<PageOutcome> {
+    const query = new URLSearchParams({ limit: String(PAGE_SIZE), ...(cursor && { cursor }) });
+    let answer: Answer;
+    try {
+      answer = await this.exchange('GET', `/operations?${query}`, undefined, {
+        signal,
+        maxBytes: MAX_PAGE_BYTES,
+      });
+    } catch (err) {
+      return { kind: 'transient', detail: this.noAnswer(err).detail };
+    }
+    const { status, body, echoesToken } = answer;
+    if (isTemporary(status)) {
+      return { kind: 'transient', detail: `Внешняя система временно недоступна (${status})` };
+    }
+    if (status < 200 || status >= 300) {
+      return { kind: 'refused', detail: `Внешняя система не отдала список операций (${status})` };
+    }
+    const page = echoesToken ? null : parsePage(body);
+    return page ?? { kind: 'malformed', detail: `Страницу операций не разобрать (${status})` };
+  }
+
   private noAnswer(err: unknown): { code: string; detail: string } {
     const code = errorCode(err);
     const detail =
@@ -97,7 +134,7 @@ export class ExternalClient {
   }
 
   private classify(op: OutgoingOperation, { status, body, echoesToken }: Answer): SendOutcome {
-    if (status === 408 || status === 429 || status >= 500) {
+    if (isTemporary(status)) {
       return { kind: 'transient', detail: `Внешняя система временно недоступна (${status})` };
     }
     if (echoesToken) {
@@ -128,7 +165,13 @@ export class ExternalClient {
   }
 
   /** The timeout covers reading the body too. Throws only if there is no whole answer. */
-  private async exchange(method: string, path: string, body?: unknown): Promise<Answer> {
+  private async exchange(
+    method: string,
+    path: string,
+    body?: unknown,
+    { signal, maxBytes = MAX_BODY_BYTES }: { signal?: AbortSignal; maxBytes?: number } = {},
+  ): Promise<Answer> {
+    const timeout = AbortSignal.timeout(this.cfg.timeoutMs);
     const res = await fetch(`${this.base}${path}`, {
       method,
       headers: {
@@ -137,21 +180,21 @@ export class ExternalClient {
       },
       body: body === undefined ? null : JSON.stringify(body),
       redirect: 'manual', // a redirect must not carry the token elsewhere
-      signal: AbortSignal.timeout(this.cfg.timeoutMs),
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
     const chunks: Uint8Array[] = [];
     let size = 0;
     for await (const chunk of res.body ?? []) {
       chunks.push(chunk);
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) break; // leaving the loop cancels the rest
+      if (size > maxBytes) break; // leaving the loop cancels the rest
     }
-    return this.read(res.status, Buffer.concat(chunks));
+    return this.read(res.status, Buffer.concat(chunks), maxBytes);
   }
 
-  private read(status: number, bytes: Buffer): Answer {
+  private read(status: number, bytes: Buffer, maxBytes: number): Answer {
     const text = bytes.toString('utf8');
-    const parsed = bytes.length <= MAX_BODY_BYTES ? parseJson(bytes) : undefined;
+    const parsed = bytes.length <= maxBytes ? parseJson(bytes) : undefined;
     const body = isDeeperThan(MAX_DEPTH, parsed) ? undefined : parsed;
     return { status, text, body, echoesToken: text.search(this.tokenPattern) >= 0 };
   }
@@ -164,6 +207,17 @@ export class ExternalClient {
       .slice(0, MAX_TEXT);
     return Buffer.from(start).toString(); // replaces a surrogate pair cut in half
   }
+}
+
+const isTemporary = (status: number) => status === 408 || status === 429 || status >= 500;
+
+/** Null if the page itself is broken; a broken item is only counted. */
+function parsePage(body: unknown): Extract<PageOutcome, { kind: 'page' }> | null {
+  if (!isObject(body) || !Array.isArray(body.items)) return null;
+  const { items, next_cursor: next } = body;
+  if (next !== null && (!isId(next) || items.length === 0)) return null;
+  const states = items.map(parseState).filter((state) => state !== null);
+  return { kind: 'page', states, unreadable: items.length - states.length, nextCursor: next };
 }
 
 /**

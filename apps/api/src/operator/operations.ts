@@ -7,7 +7,7 @@ import { MAX_BODY_BYTES } from '../exchange/wire.js';
 import { cursorTime, toPage } from '../tasks/input.js';
 import { discrepancyReason } from './advice.js';
 import { allowedActions } from './allowed.js';
-import type { OperationsQuery } from './input.js';
+import type { DiscrepanciesQuery, OperationsQuery } from './input.js';
 import { actorName, SYSTEM } from './names.js';
 
 /** Ids of the open discrepancies of an operation, oldest first; `o` is the operations row. */
@@ -136,35 +136,62 @@ export async function readCard(tx: PoolClient, id: string) {
   };
 }
 
+type DiscrepancyRow = {
+  id: string;
+  external_operation_id: string;
+  operation_id: string | null;
+  /** Of our operation: the queue hides the discrepancies of a released one. */
+  control: Control | null;
+  kind: DiscrepancyKind;
+  status: 'open' | 'closed';
+  details: unknown;
+  opened_at: Date;
+  closed_at: Date | null;
+  close_reason: string | null;
+  row_version: number;
+  user_name: string | null;
+};
+const DISCREPANCIES = `SELECT d.id, d.external_operation_id, d.operation_id, o.control, d.kind,
+    d.status, d.details, d.opened_at, d.closed_at, d.close_reason,
+    d.row_version::int AS row_version, u.name AS user_name, ${cursorTime('d.opened_at')} AS cursor_at
+  FROM discrepancies d LEFT JOIN users u ON u.id = d.closed_by
+  LEFT JOIN operations o ON o.id = d.operation_id`;
+
+const toDiscrepancy = ({
+  user_name,
+  cursor_at: _,
+  ...row
+}: DiscrepancyRow & { cursor_at: string }) => ({
+  ...row,
+  reason: discrepancyReason(row.kind),
+  closed_by: row.status === 'closed' ? (user_name ?? SYSTEM) : null,
+});
+
 export async function readDiscrepancies(
   tx: PoolClient,
   where: 'd.operation_id = $1' | 'd.id = $1',
   id: string,
 ) {
-  const { rows } = await tx.query<{
-    id: string;
-    external_operation_id: string;
-    operation_id: string | null;
-    kind: DiscrepancyKind;
-    status: 'open' | 'closed';
-    details: unknown;
-    opened_at: Date;
-    closed_at: Date | null;
-    close_reason: string | null;
-    row_version: number;
-    user_name: string | null;
-  }>(
-    `SELECT d.id, d.external_operation_id, d.operation_id, d.kind, d.status, d.details, d.opened_at,
-            d.closed_at, d.close_reason, d.row_version::int AS row_version, u.name AS user_name
-     FROM discrepancies d LEFT JOIN users u ON u.id = d.closed_by
-     WHERE ${where} ORDER BY d.opened_at, d.id`,
+  const { rows } = await tx.query<DiscrepancyRow & { cursor_at: string }>(
+    `${DISCREPANCIES} WHERE ${where} ORDER BY d.opened_at, d.id`,
     [id],
   );
-  return rows.map(({ user_name, ...row }) => ({
-    ...row,
-    reason: discrepancyReason(row.kind),
-    closed_by: row.status === 'closed' ? (user_name ?? SYSTEM) : null,
-  }));
+  return rows.map(toDiscrepancy);
+}
+
+/** All of them, also those the queue does not show, newest first. */
+export async function listDiscrepancies(
+  db: Pool,
+  { state, kind, cursor, limit }: DiscrepanciesQuery,
+) {
+  const { rows } = await db.query<DiscrepancyRow & { cursor_at: string }>(
+    `${DISCREPANCIES}
+     WHERE ($2::text IS NULL OR d.status = $2) AND ($3::text IS NULL OR d.kind = $3)
+       AND ($4::timestamptz IS NULL OR (d.opened_at, d.id) < ($4, $5::uuid))
+     ORDER BY d.opened_at DESC, d.id DESC LIMIT $1`,
+    [limit + 1, state, kind, cursor?.at ?? null, cursor?.id ?? null],
+  );
+  return toPage('discrepancies', rows, limit, toDiscrepancy);
 }
 
 /** One quarantined message with its body, for a person to read before closing it, or null. */

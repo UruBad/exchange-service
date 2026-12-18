@@ -71,6 +71,9 @@ services:
       # Short pauses for the demonstration; the defaults in the code are 5 s and 10 attempts.
       RETRY_BASE_MS: ${RETRY_BASE_MS:-1000}
       MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}
+      # Likewise: the defaults are a reconciliation in 5 minutes and a result overdue after 10.
+      RECONCILE_INTERVAL_MS: ${RECONCILE_INTERVAL_MS:-30000}
+      RESULT_OVERDUE_MS: ${RESULT_OVERDUE_MS:-60000}
       WEB_DIR: /app/apps/web/dist
     ports: ["127.0.0.1:3100:3100"]
     depends_on:

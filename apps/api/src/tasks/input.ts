@@ -90,7 +90,7 @@ function isTimestamp(text: string): boolean {
 }
 
 /** `list` keeps a cursor of one list from being used in another, which sorts by another time. */
-export type ListName = 'tasks' | 'report' | 'queue' | 'operations';
+export type ListName = 'tasks' | 'report' | 'queue' | 'operations' | 'discrepancies' | 'runs';
 
 export const encodeCursor = (list: ListName, { at, id }: Cursor) =>
   Buffer.from(JSON.stringify([list, at, id])).toString('base64url');

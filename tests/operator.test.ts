@@ -295,6 +295,10 @@ describe('права', () => {
   const routes: [string, string, unknown?][] = [
     ['GET', '/api/operator/queue'],
     ['GET', '/api/operator/operations'],
+    ['GET', '/api/operator/discrepancies'],
+    ['GET', '/api/operator/metrics'],
+    ['GET', '/api/operator/reconciliation/runs'],
+    ['POST', '/api/operator/reconciliation/runs', {}],
     ['GET', `/api/operator/operations/${ID}`],
     ['GET', `/api/operator/inbox/${ID}`],
     ...COMMANDS.map((c): [string, string, unknown] => [

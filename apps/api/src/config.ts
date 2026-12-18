@@ -17,6 +17,18 @@ export type DeliveryConfig = {
   errorPauseMs: number;
 };
 
+/** Timings of the reconciliation, in milliseconds (spec sections 5 and 6). */
+export type ReconcileConfig = {
+  /** From the start of one run to the next one of the schedule. */
+  intervalMs: number;
+  /** How often the worker looks for a run that an operator has asked for. */
+  pollMs: number;
+  /** How long an accepted operation may stay without an outcome. */
+  overdueMs: number;
+  /** First pause before a page is asked for again. */
+  retryMs: number;
+};
+
 export type Config = {
   host: string;
   port: number;
@@ -27,6 +39,7 @@ export type Config = {
   /** Key of the signatures of callbacks. */
   callbackSecret: string;
   delivery: DeliveryConfig;
+  reconcile: ReconcileConfig;
   /** SCHEDULES=off disables every timer; tests drive the loops explicitly. */
   schedulesEnabled: boolean;
   webDir: string | null;
@@ -85,6 +98,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     emulatorToken,
     callbackSecret: required('CALLBACK_SECRET'),
     delivery,
+    reconcile: {
+      intervalMs: integer('RECONCILE_INTERVAL_MS', 300_000),
+      pollMs: integer('RECONCILE_POLL_MS', 1_000),
+      overdueMs: integer('RESULT_OVERDUE_MS', 600_000),
+      retryMs: integer('RECONCILE_RETRY_MS', 1_000),
+    },
     schedulesEnabled: env.SCHEDULES !== 'off',
     webDir: env.WEB_DIR ?? null,
   };

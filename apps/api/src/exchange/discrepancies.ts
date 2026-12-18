@@ -5,13 +5,15 @@ import { type Actor, writeAudit } from './audit.js';
 import { canonical } from './canonical.js';
 import type { FactSource } from './fact.js';
 
-export type DiscrepancyKind =
-  | 'missed_update'
-  | 'missing_externally'
-  | 'unknown_to_us'
-  | 'contradiction'
-  | 'content_mismatch'
-  | 'result_overdue';
+export const DISCREPANCY_KINDS = [
+  'missed_update',
+  'missing_externally',
+  'unknown_to_us',
+  'contradiction',
+  'content_mismatch',
+  'result_overdue',
+] as const;
+export type DiscrepancyKind = (typeof DISCREPANCY_KINDS)[number];
 
 export type SystemActor = Extract<Actor, { kind: 'system' }>;
 

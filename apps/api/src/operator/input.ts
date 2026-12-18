@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { DISCREPANCY_KINDS, type DiscrepancyKind } from '../exchange/discrepancies.js';
 import type { Control, Delivery, Execution } from '../exchange/lock.js';
 import { isObject } from '../exchange/wire.js';
 import { normalizeText } from '../tasks/content.js';
@@ -19,6 +20,10 @@ export type OperationsQuery = PageQuery & {
   delivery: Delivery | null;
   execution: Execution | null;
   control: Control | null;
+};
+export type DiscrepanciesQuery = PageQuery & {
+  state: 'open' | 'closed' | null;
+  kind: DiscrepancyKind | null;
 };
 /** `row_version` is the version of the record on the operator's screen. */
 export type CommandInput = { row_version: number; reason: string | null };
@@ -58,6 +63,12 @@ export const parseOperationsQuery = (query: Query): OperationsQuery => ({
   ]),
   execution: choice(query, 'execution', ['unconfirmed', 'running', 'succeeded', 'failed']),
   control: choice(query, 'control', ['active', 'released']),
+});
+
+export const parseDiscrepanciesQuery = (query: Query): DiscrepanciesQuery => ({
+  ...parsePage('discrepancies', query),
+  state: choice(query, 'state', ['open', 'closed']),
+  kind: choice(query, 'kind', DISCREPANCY_KINDS),
 });
 
 export function parseCommand(body: unknown): CommandInput {

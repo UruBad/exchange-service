@@ -175,20 +175,33 @@ CREATE TABLE discrepancies (
   UNIQUE (external_operation_id, kind, fingerprint)
 );
 CREATE INDEX discrepancies_open_idx ON discrepancies (opened_at, id) WHERE status = 'open';
+CREATE INDEX discrepancies_opened_idx ON discrepancies (opened_at DESC, id DESC);
 CREATE INDEX discrepancies_operation_idx ON discrepancies (operation_id);
 
+-- The api puts a manual run in the queue; the worker starts it, or one of the schedule.
 CREATE TABLE reconciliation_runs (
   id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   trigger      text NOT NULL CHECK (trigger IN ('manual', 'schedule')),
-  status       text NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'succeeded', 'failed')),
-  boundary_at  timestamptz NOT NULL DEFAULT now(),
-  started_at   timestamptz NOT NULL DEFAULT now(),
+  requested_by uuid REFERENCES users (id),
+  status       text NOT NULL DEFAULT 'queued'
+               CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+  created_at   timestamptz NOT NULL DEFAULT clock_timestamp(),
+  -- The real start. Only operations accepted before it can be missing in the export.
+  boundary_at  timestamptz,
   finished_at  timestamptz,
-  summary      jsonb,
-  error        text
+  compared     integer,
+  fixed        integer,
+  opened       integer,
+  error        text,
+  CHECK ((trigger = 'manual') = (requested_by IS NOT NULL)),
+  CHECK ((status = 'queued') = (boundary_at IS NULL)),
+  CHECK ((status IN ('completed', 'failed')) = (finished_at IS NOT NULL)),
+  CHECK (status <> 'failed' OR error IS NOT NULL)
 );
--- At most one run at a time.
-CREATE UNIQUE INDEX reconciliation_runs_one_running ON reconciliation_runs ((true)) WHERE status = 'running';
+-- At most one run waits or is under way.
+CREATE UNIQUE INDEX reconciliation_runs_one_active ON reconciliation_runs ((true))
+  WHERE status IN ('queued', 'running');
+CREATE INDEX reconciliation_runs_created_idx ON reconciliation_runs (created_at DESC, id DESC);
 
 -- Privileges for the runtime role, only what the design needs.
 -- Task content is immutable (no UPDATE/DELETE); operations are never deleted;

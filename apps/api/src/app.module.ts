@@ -6,6 +6,8 @@ import { createPool } from './db/pool.js';
 import { DeliveryLoop } from './exchange/delivery-loop.js';
 import { EventsController } from './exchange/events.controller.js';
 import { operatorControllers, operatorProviders } from './operator/operator.module.js';
+import { ReconcileController } from './reconcile/reconcile.controller.js';
+import { ReconcileLoop } from './reconcile/scheduler.js';
 import { taskControllers, taskProviders } from './tasks/tasks.module.js';
 
 const providers = [
@@ -22,12 +24,13 @@ const providers = [
     ...authControllers,
     ...taskControllers,
     ...operatorControllers,
+    ReconcileController,
     EventsController,
   ],
   providers: [...providers, ...taskProviders, ...operatorProviders],
 })
 export class AppModule {}
 
-/** Worker process: the delivery loop; HTTP only for health checks. */
-@Module({ controllers: [HealthController], providers: [...providers, DeliveryLoop] })
+/** Worker process: delivery and reconciliation; HTTP only for health checks. */
+@Module({ controllers: [HealthController], providers: [...providers, DeliveryLoop, ReconcileLoop] })
 export class WorkerModule {}
