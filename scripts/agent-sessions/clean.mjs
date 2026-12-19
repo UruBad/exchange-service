@@ -1,5 +1,8 @@
 // Cleans Claude Code logs: what must not leave the machine becomes a label, the structure and the ids stay.
+// What describes the owner's computer is recognised in listing.mjs and goes as a whole.
 // check-archive.mjs looks for the same things with patterns of its own. Never let the two share code.
+
+import { KINDS, segments } from './listing.mjs';
 
 const label = (kind, n) => `[УДАЛЕНО: ${kind}${n === undefined ? '' : `, ${n}`}]`;
 export const USER_LABEL = '[пользователь]';
@@ -7,7 +10,7 @@ const KIND = {
   key: 'закрытый ключ', token: 'токен', auth: 'заголовок Authorization', cookie: 'cookie', password: 'пароль', email: 'email',
   account: 'id учётной записи', organisation: 'id организации', user: 'имя пользователя компьютера', host: 'имя компьютера',
   path: 'путь вне репозитория', foreign: 'посторонний проект', skills: 'список навыков', connectors: 'список инструментов коннекторов',
-  connector: 'инструмент коннектора', instructions: 'инструкции коннекторов', hook: 'команда хука', program: 'посторонняя программа', image: 'изображение',
+  connector: 'инструмент коннектора', instructions: 'инструкции коннекторов', hook: 'команда хука', program: 'посторонняя программа', machine: 'сведения о компьютере', listing: 'результат со сведениями о компьютере', command: 'команда со сведениями о компьютере', session: 'id чужой сессии', image: 'изображение',
 };
 
 const Q = '[\\\\"\'`]'; // quotes, also escaped ones
@@ -29,7 +32,12 @@ const COOKIE_JAR = /(\t(?:TRUE|FALSE)\t\d+\t[^\t\n]+\t)([^\s]{8,})/g;
 const URL_PASSWORD = /(\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/"'`\\]*:)([^\s@"'`/\\]{3,})(?=@)/gi;
 const ASSIGNED = new RegExp(`([\\w-]*(?:password|passwd|secret|token(?!s)|api[_-]?key)[\\w-]*)(${Q}*\\s*[:=]\\s*)(${Q}*)([^\\s"'\`\\\\,;<>(){}\\[\\]]{6,})(\\(?)`, 'gi');
 const SECRET_KEY = /^(?:[\w-]*(?:password|passwd|secret|api[_-]?key|(?:access|refresh|auth|session|bearer)[_-]?token)|token|authorization|(?:set-)?cookie)$/i;
-const PLAIN_WORD = /^(?:string|number|boolean|undefined|required|optional|password|passwd|secret|token|cookie|bearer|session)$/i;
+const PLAIN_WORD = /^(?:str|text|true|false|null|none|unused|wrong|unknown|missing|string|number|boolean|undefined|required|optional|password|passwd|secret|token|cookie|bearer|session)$/i;
+// A password of letters or digits only, next to the word for it.
+const SPOKEN = new RegExp(`((?:password|passwd|passphrase|пароль)${Q}*(?:\\s*[:=]\\s*|\\s+(?:is|was|это|—|-)\\s+)${Q}*)([A-Za-z]{8,}|\\d{6,})(?![\\w(.\\[-])`, 'gi');
+const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const ORG_PROSE = new RegExp(`((?:account|organi[sz]ation|\\borg\\b|аккаунт|учётн|организаци)[^\\n]{0,40}?)(?<![0-9a-f-])(${UUID})`, 'gi');
+const SESSION = new RegExp(`((?:session|agent|parent)_?(?:uu)?id\\W{1,8})(${UUID}|a[0-9a-f]{16})(?![0-9a-f])`, 'gi');
 const EMAIL = /(?<![\w.+-])([\w.+-]+)(?:@|%40)((?:[a-z0-9-]+\.)+[a-z]{2,})(?![\w-])/gi;
 const NOT_A_DOMAIN = /\.(?:tgz|gz|zip|[cm]?[jt]sx?|json|md|txt|ya?ml|html|css|png|sql|sh|map|lock)$/i;
 const OPEN_ADDRESS = /^(?:noreply@anthropic\.com|git@github\.com|.*@(?:.*\.)?example\.(?:com|org|net)|.*\.(?:test|local|localhost|invalid|example))$/i;
@@ -47,7 +55,7 @@ const PROGRAM = new RegExp(`(^|${NL})(?!(?:node|api|web|worker|emulator|[\\w-]+-
 const HOME_OK = /^(?:\.(?!claude\/projects\/|claude\/skills|claude\/plugins\/|ssh|aws|kube|config)[\w.-]+|\.claude\/plugins(?:\/cache(?:\/claude-plugins-official(?:\/superpowers.*)?)?)?|Library\/(?:Caches\/ms-playwright|Containers\/com\.docker\.docker)|Library(?:\/Caches|\/Containers|\/Group)?)(?:\/|\.?$)/;
 
 export function createCleaner({
-  user, home = `/Users/${user}`, repo, hosts = [], accounts = [], organisations = [], terms = [], isPublic = () => false, usedTools = new Set(), foreignImages = new Set(),
+  user, home = `/Users/${user}`, repo, hosts = [], accounts = [], organisations = [], terms = [], isPublic = () => false, usedTools = new Set(), foreignImages = new Set(), machine = null,
 }) {
   const files = {}; const memo = new Map(); const images = new Map();
   const slug = (path) => path.replace(/[^a-zA-Z0-9]/g, '-');
@@ -81,6 +89,18 @@ export function createCleaner({
     const listed = (kind) => (_, head, body) => `${head}\n${mark(kind, (body.match(/(?:^|n|\n)- /g) ?? []).length || undefined)}\n`;
     let s = text;
     s = s.replace(SKILLS, listed(KIND.skills)).replace(SERVED, listed(KIND.skills)).replace(INSTRUCTIONS, (_, head) => `${head}\n${mark(KIND.instructions)}\n`);
+    if (machine) {
+      const parts = segments(s); let out = ''; let dropped = false;
+      for (let i = 0; i < parts.length; i += 2) {
+        const gap = i ? parts[i - 1] : '';
+        if (machine.taint(parts[i])) {
+          // Neighbouring pieces share one label.
+          if (!dropped) out += gap + mark(KIND.machine);
+          dropped = true;
+        } else { out += gap + parts[i]; if (parts[i].trim()) dropped = false; }
+      }
+      s = out;
+    }
     s = s.replace(PROGRAM, (_, start) => start + mark(KIND.program));
     s = s.replace(PRIVATE_KEY, () => mark(KIND.key));
     s = s.replace(TOKENS, () => mark(KIND.token));
@@ -99,8 +119,11 @@ export function createCleaner({
       const env = /^[A-Z][A-Z0-9_]*$/.test(name) && eq === '=';
       return !call && isSecret(value, { quoted: quote !== '', env }) ? `${name}${eq}${quote}${mark(secretKind(name))}` : all;
     });
+    s = s.replace(SPOKEN, (all, head, value) => (isPublic(value) || PLAIN_WORD.test(value) ? all : head + mark(KIND.password)));
     s = s.replace(EMAIL, (all, name, domain) => (OPEN_ADDRESS.test(`${name}@${domain}`) || NOT_A_DOMAIN.test(domain) ? all : mark(KIND.email)));
     s = s.replace(ACCOUNT_FIELD, (_, head, what) => head + mark(/^acc/i.test(what) ? KIND.account : KIND.organisation));
+    s = s.replace(ORG_PROSE, (all, head, id) => (machine?.ownIds.has(id) ? all : head + mark(/acc|акк|уч/i.test(head) ? KIND.account : KIND.organisation)));
+    if (machine) s = s.replace(SESSION, (all, head, id) => (machine.ownIds.has(id) ? all : head + mark(KIND.session)));
     if (ACCOUNTS) s = s.replace(ACCOUNTS, () => mark(KIND.account));
     if (ORGS) s = s.replace(ORGS, () => mark(KIND.organisation));
     if (HOSTS) s = s.replace(HOSTS, () => mark(KIND.host));
@@ -141,7 +164,18 @@ export function createCleaner({
       return inner(all.replace(/\r?\n|\\+n/g, ''), (b) => b.replace(new RegExp(`.{${width}}(?=.)`, 'g'), (l) => l + gap[0])) ?? all;
     });
     s = s.replace(/(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{16,}={0,2}/g, (all) => inner(all, (b) => b) ?? all);
-    return s;
+    s = s.replace(/(?<![0-9a-zA-Z])(?:[0-9a-fA-F]{2}){8,}(?![0-9a-zA-Z])/g, (all) => {
+      const open = decode(Buffer.from(all, 'hex').toString('base64'));
+      if (open === null) return all;
+      const closed = string(open, add, depth + 1);
+      return closed === open ? all : Buffer.from(closed).toString('hex');
+    });
+    return s.replace(/[\w.~!*()+/:@&=$,;?#-]*(?:%[0-9a-fA-F]{2}[\w.~!*()+/:@&=$,;?#-]*)+/g, (all) => {
+      let open;
+      try { open = decodeURIComponent(all); } catch { return all; }
+      const closed = string(open, add, depth + 1);
+      return closed === open ? all : encodeURIComponent(closed);
+    });
   }
 
   function string(text, add, depth = 0) {
@@ -185,6 +219,24 @@ export function createCleaner({
     return out;
   }
 
+  const sized = (what, kind, length) => `[УДАЛЕНО: ${what} (${KINDS[kind] ?? kind}), ${length} знаков]`;
+  /** A listing goes as a whole; only lines known to be of this project stay. */
+  function redact(text, kind, add) {
+    const lines = text.split('\n'); const kept = lines.filter((l) => machine.ours(l));
+    if (kept.length === lines.filter((l) => l.trim()).length) return text;
+    add(KIND.listing);
+    return [sized(KIND.listing, kind, text.length), ...kept].join('\n');
+  }
+  function withheld(value, kind, add, key = '') {
+    if (typeof value === 'string') return /(?:Path|Id|type|media_type|base64|data|status)$/.test(key) || !value.trim() ? value : redact(value, kind, add);
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+      if (value.length && value.every((v) => typeof v === 'string')) return redact(value.join('\n'), kind, add).split('\n');
+      return value.map((v) => withheld(v, kind, add, key));
+    }
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, withheld(v, kind, add, k)]));
+  }
+
   function image(holder, field, ctx, add) {
     if (ctx.foreign) { add(KIND.image); return label(KIND.image); }
     images.set(holder[field].length + holder[field].slice(-64), true);
@@ -193,7 +245,12 @@ export function createCleaner({
   }
   function walk(value, add, ctx, key = '') {
     if (typeof value === 'string') {
-      if (key === 'signature') return value;
+      if (key === 'signature' && /^[A-Za-z0-9+/_-]{80,}={0,2}$/.test(value)) return value;
+      if (machine && key === 'command') {
+        const kind = machine.withhold(value);
+        if (kind) { add(KIND.command); return sized(KIND.command, kind, value.length); }
+      }
+      if (machine && /^(?:session|agent|parent)_?(?:uu)?id$/i.test(key) && ctx.depth > 0 && new RegExp(`^(?:${UUID}|a[0-9a-f]{16})$`).test(value) && !machine.ownIds.has(value)) { add(KIND.session); return label(KIND.session); }
       if (SECRET_KEY.test(key) && isSecret(value, { quoted: true })) { add(secretKind(key)); return label(secretKind(key)); }
       return string(value, add, ctx.depth);
     }
@@ -204,7 +261,11 @@ export function createCleaner({
   }
   function object(value, add, ctx) {
     let inner = ctx;
-    if (value.type === 'tool_result' && value.tool_use_id) inner = { ...ctx, foreign: foreignImages.has(value.tool_use_id) };
+    if (value.type === 'tool_result' && value.tool_use_id) {
+      inner = { ...ctx, foreign: foreignImages.has(value.tool_use_id) };
+      const found = machine?.listings.get(value.tool_use_id);
+      if (found) value = { ...value, content: withheld(value.content, found.kind, add) };
+    }
     const picture = /^image\//.test(value.media_type ?? value.type ?? '');
     const out = {};
     for (const [k, v] of Object.entries(value)) {
@@ -248,11 +309,17 @@ export function createCleaner({
       const add = (kind, n) => { changed = true; count(kind, n); };
       const results = Array.isArray(row.message?.content) ? row.message.content.filter((b) => b?.type === 'tool_result') : [];
       const ctx = { depth: 0, foreign: results.some((b) => foreignImages.has(b.tool_use_id)), images: () => { ctx.seen = (ctx.seen ?? 0) + 1; } };
-      const next = walk(row, add, ctx);
+      const found = machine && results.map((b) => machine.listings.get(b.tool_use_id)).find(Boolean);
+      const next = walk(found && row.toolUseResult ? { ...row, toolUseResult: withheld(row.toolUseResult, found.kind, () => {}) } : row, add, ctx);
       if (ctx.seen) { files[file] ??= {}; files[file]['изображения проекта, оставлены'] = (files[file]['изображения проекта, оставлены'] ?? 0) + ctx.seen; }
       return changed ? JSON.stringify(next) : text;
     },
     text: (text, file) => string(text, counter(file)),
+    /** The output of a tool in a file of its own. */
+    output(text, file, name) {
+      const kind = machine?.files.get(name)?.kind ?? machine?.looks(text);
+      return this.text(kind ? redact(text, kind, counter(file)) : text, file);
+    },
     value: (value, file) => walk(value, counter(file), { depth: 0 }),
     counts: () => files,
     distinctImages: () => images.size,

@@ -11,6 +11,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { checkArchive, machineFacts, readTar } from './check-archive.mjs';
 import { createCleaner } from './clean.mjs';
 import { buildRegistry, defaultLogDirs } from './collect.mjs';
+import { learn, ownerNames } from './listing.mjs';
 
 const ARCHIVE = 'agent-sessions.tar.gz';
 const ROOT = 'agent-sessions';
@@ -180,7 +181,7 @@ const cell = (v) => String(v ?? NONE).replace(/\|/g, '\\|').replace(/\n/g, ' ');
 const table = (head, rows) => [`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...rows.map((r) => `| ${r.map(cell).join(' | ')} |`)].join('\n');
 const short = (c) => `\`${c.hash.slice(0, 7)}\``;
 
-function guide({ head, repoUrl, registry, subagents, trailers, usage, cleaning, terms }) {
+function guide({ head, repoUrl, registry, subagents, trailers, usage, cleaning, terms, skills }) {
   const t = registry.totals; const main = usage.sessions.filter((s) => s.kind === 'main');
   const stops = registry.sessions.filter((s) => s.interruptions?.length);
   return `# Архив агентских сессий
@@ -208,7 +209,7 @@ ${main.map((s) => `- Журнал главной сессии \`${s.id}\` дов
 
 ## Как пройти по связям
 
-1. Субагент запускается вызовом инструмента \`Agent\`. В \`registry.json\` у него есть \`parent_id\` и \`launch_tool_use_id\`; в журнале родителя этот ID стоит в \`message.content[].id\`.
+1. Субагент запускается вызовом инструмента \`Agent\` (исключение названо в разделе о сессиях). В \`registry.json\` у него есть \`parent_id\` и \`launch_tool_use_id\`; в журнале родителя этот ID стоит в \`message.content[].id\`.
 2. Внутри журнала события связаны полями \`uuid\` и \`parentUuid\`, вызов и его результат — \`id\` и \`tool_use_id\`.
 3. Журнал субагента начинается с копий нескольких записей родителя (\`queued_command\`) с более ранним временем. В реестре они не считаются началом работы.
 4. Рассуждения модели в журнале есть только как подпись (\`signature\`). Текста в нём нет, он не удалялся.
@@ -224,9 +225,9 @@ ${main.map((s) => `- Журнал главной сессии \`${s.id}\` дов
 
 ## Прерванные и возобновлённые сессии
 
-${stops.length ? table(['Сессия', 'Задача', 'Остановлена (UTC)', 'Причина', 'Продолжена (UTC)'], stops.flatMap((s) => s.interruptions.map((i) => [`\`${s.id}\``, s.task, i.at_utc, `${i.error ?? NONE}, HTTP ${i.http_status ?? NONE}`, i.resumed_at_utc ?? 'не продолжена']))) : 'В журналах нет.'}
+${stops.length ? table(['Сессия', 'Задача', 'Остановлена (UTC)', 'Причина', 'Продолжена (UTC)'], stops.flatMap((s) => s.interruptions.map((i) => [`\`${s.id}\``, s.task, i.at_utc, `${/weekly limit/i.test(i.message ?? '') ? 'исчерпан недельный лимит использования Claude' : i.error ?? NONE} (HTTP ${i.http_status ?? NONE})`, i.resumed_at_utc ?? 'не продолжена']))) : 'В журналах нет.'}
 
-Запусков субагентов, которые не удались и не оставили журнала: ${registry.sessions.filter((s) => s.kind === 'subagent_launch_failed').length}.
+${registry.sessions.filter((s) => s.kind === 'subagent' && !s.launch_tool_use_id).map((s) => `Субагент \`${s.id}\` (${s.task ?? NONE}) запущен навыком${skills.get(s.id) ? ` \`${skills.get(s.id)}\`` : ''}, а не вызовом \`Agent\`: \`launch_tool_use_id\` у него нет, родитель взят из папки журналов.\n\n`).join('')}Запусков субагентов, которые не удались и не оставили журнала: ${registry.sessions.filter((s) => s.kind === 'subagent_launch_failed').length}.
 
 ## Подписи коммитов
 
@@ -246,9 +247,11 @@ ${table(['Вид', 'Замен'], Object.entries(cleaning.by_kind).map(([k, n]) 
 
 - Одно значение считается столько раз, сколько встречается; журналы повторяют одни и те же данные по несколько раз.
 - Среди удалённых «токенов» и «паролей» есть выдуманные значения из тестов. Демонстрационные пароли этого репозитория оставлены.
-- Данные других проектов владельца определены по списку из ${terms} названий; сам список не прикладывается.
+- Результаты, которые описывают компьютер владельца (файлы, программы, контейнеры, навыки, настройки, чужие журналы), заменены целиком: ${count(cleaning.machine_listings.calls)} вызовов инструментов. Метка называет вид и длину. Оставлены только строки, о которых точно известно, что они относятся к этому проекту.
+- Так же заменены команды, которые такие сведения ищут, и фразы, которые их пересказывают. Всё сомнительное заменено, поэтому местами потеряны и безобидные подробности, больше всего в журналах сборки и проверки этого архива.
 - Снимки экрана этого проекта оставлены: ${cleaning.screenshots.entries} записей, разных изображений ${cleaning.screenshots.distinct}.
-- Перед сохранением архив проверила вторая, независимая программа; она искала то же самое своими правилами, в том числе внутри base64.
+- Перед сохранением архив проверила вторая программа со своими правилами. Она ищет: ключи и токены известных видов, заголовки Authorization, cookie, пароли рядом со словом «пароль» или password, адреса почты, ID учётной записи и организации; пути и имена файлов домашней папки, имена контейнеров, образов и томов, переменные и текст хуков, имена и описания личных навыков, чужие сессии, посторонние программы. Текст читается и внутри JSON, base64, hex и процентной записи.
+- Чего не может гарантировать никто: имя, которого нет ни в списке, ни на компьютере в момент сборки, секрет неизвестного вида, пересказ чужих сведений другими словами. Изображения программа не читает.
 
 ## Чего нет
 
@@ -271,19 +274,20 @@ function links(value, out = [], key = '') {
 }
 
 export function pack({
-  repo, logDirs, taskDirs = [], out, commit, repoUrl = null, user, home, hosts = [], facts, makeCleaner = createCleaner, warn = () => {},
+  repo, logDirs, taskDirs = [], out, commit, repoUrl = null, user, home, hosts = [], facts, machine, allowMissing = [], makeCleaner = createCleaner, warn = () => {},
 }) {
   const head = checkRepo(repo, commit);
   const termsFile = join(out, 'private-terms.txt');
-  if (!existsSync(termsFile)) throw new Error(`${termsFile} is missing: list the names of your other projects there, one per line, or leave it empty`);
+  if (!existsSync(termsFile)) throw new Error(`${termsFile} is missing: list the names of your other projects there, one per line, at least one`);
   const terms = readFileSync(termsFile, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  if (!terms.length) throw new Error(`${termsFile} is empty: name your other projects there, one per line, at least one`);
+  if (!repoUrl) warn('WARNING: no --repo-url given, the guide will say that the address of the repository is not set');
   for (const f of [ARCHIVE, `${ARCHIVE}.sha256`]) rmSync(join(out, f), { force: true }); // an old archive is worse than none
 
   const { sources, skipped } = readSources(logDirs, taskDirs);
   const known = survey(sources, repo);
   const published = git(repo, 'log', 'HEAD', '-p', '--no-color', '--no-ext-diff', '--format=%B').toLowerCase();
   const isPublic = (v) => v.length > 3 && published.includes(v.toLowerCase());
-  const cleaner = makeCleaner({ user, home, repo, hosts, terms, isPublic, ...known });
 
   // The registry is built from the same copy that is packed, so both end at the same event.
   const copy = mkdtempSync(join(tmpdir(), 'agent-sessions-'));
@@ -294,6 +298,16 @@ export function pack({
     for (const s of sources) { const to = join(copy, s.name); mkdirSync(dirname(to), { recursive: true }); writeFileSync(to, s.data); }
     registry = buildRegistry({ logDirs: dirs, repo });
   } finally { rmSync(copy, { recursive: true, force: true }); }
+
+  const sdd = join(repo, '.superpowers/sdd');
+  const plans = existsSync(sdd) ? readdirSync(sdd).sort(byName).filter((d) => existsSync(join(sdd, d, 'progress.md'))) : [];
+  if (!plans.length) throw new Error('no ledger found in .superpowers/sdd');
+  const ownIds = new Set(registry.sessions.map((s) => s.id).filter(Boolean));
+  const dictionary = new Set(existsSync('/usr/share/dict/words') ? readFileSync('/usr/share/dict/words', 'utf8').toLowerCase().split('\n') : []);
+  const briefs = plans.flatMap((p) => readdirSync(join(sdd, p)).filter((f) => /^task-\d+-brief\.md$/.test(f)).map((f) => readFileSync(join(sdd, p, f), 'utf8')));
+  const publicText = [git(repo, 'log', 'HEAD', '-p', '--no-color', '--no-ext-diff', '--format=%B'), ...briefs].join('\n');
+  const knowledge = learn({ sources, home, repo, terms, machine, isPublic, publicText, dictionary, ownIds });
+  const cleaner = makeCleaner({ user, home, repo, hosts, terms, isPublic, ...known, machine: knowledge });
 
   const mapFile = join(repo, 'docs/commit-hash-map.tsv');
   const hashMap = new Map(existsSync(mapFile) ? readFileSync(mapFile, 'utf8').trim().split('\n').slice(1).map((l) => l.split('\t')) : []);
@@ -314,9 +328,6 @@ export function pack({
   const putJson = (name, value) => put(name, `${JSON.stringify(cleaner.value(value, name), null, 2)}\n`);
 
   // The ledger, the briefs and the reports.
-  const sdd = join(repo, '.superpowers/sdd');
-  const plans = existsSync(sdd) ? readdirSync(sdd).sort(byName).filter((d) => existsSync(join(sdd, d, 'progress.md'))) : [];
-  if (!plans.length) throw new Error('no ledger found in .superpowers/sdd');
   const ledger = [];
   for (const plan of plans) {
     for (const f of readdirSync(join(sdd, plan)).sort(byName).filter((n) => /^(progress|task-[\w-]+)\.md$/.test(n))) {
@@ -370,7 +381,7 @@ export function pack({
         if (links(row).join('\n') !== links(after).join('\n')) throw new Error(`the cleaning changed a link in ${name}:${i + 1}`);
         return cleaned;
       }).join('\n'));
-    } else put(name, cleaner.text(text, name));
+    } else put(name, cleaner.output ? cleaner.output(text, name, s.name.split('/').at(-1)) : cleaner.text(text, name));
   }
 
   putJson('registry.json', registry);
@@ -389,6 +400,10 @@ ${table(['Субагент', 'Описание запуска', 'Задача', 
 ${own.map((s) => `\`${s.id}\`, ${s.models?.join(', ') ?? NONE}:\n\n${s.commits_made.map((c) => `- \`${c.hash}\` ${c.subject}`).join('\n')}`).join('\n\n') || 'Нет.'}
 `, 'subagents.md'));
 
+  const skills = new Map(sources.flatMap((s) => {
+    const id = /agent-([^/]+)\.forked-skill\.json$/.exec(s.name)?.[1];
+    try { return id ? [[id, JSON.parse(s.data.toString('utf8')).skillName]] : []; } catch { return []; }
+  }));
   const present = new Set(sources.map((s) => s.name.split('/').at(-1)));
   const links2logs = new Set(skipped.map((s) => s.file.split('/').at(-1)));
   const lost = [...known.mentioned].filter((m) => !present.has(m) && !links2logs.has(m) && !sources.some((s) => s.name.endsWith(`agent-${m.replace(/\.output$/, '')}.jsonl`))).sort(byName);
@@ -397,14 +412,16 @@ ${own.map((s) => `\`${s.id}\`, ${s.models?.join(', ') ?? NONE}:\n\n${s.commits_m
   const cleaning = {
     notes: ['Counts only; the removed values are not recorded anywhere.', 'A value counts every time it occurs.'],
     total: Object.values(byKind).reduce((a, b) => a + b, 0), by_kind: Object.fromEntries(Object.entries(byKind).sort(([, a], [, b]) => b - a)),
+    machine_listings: { calls: knowledge.listings.size, files: sources.filter((s) => knowledge.files.has(s.name.split('/').at(-1))).length },
     screenshots: { entries: pictures, distinct: cleaner.distinctImages?.() ?? null }, by_file: Object.fromEntries(Object.entries(perFile).sort(([a], [b]) => byName(a, b))),
     left_out: skipped, not_available: lost.length ? [`Файлы, на которые журналы ссылаются, но которых уже нет на диске или которые только упомянуты в тексте: ${lost.join(', ')}`] : [],
   };
   putJson('cleaning.json', cleaning);
-  put('README.md', cleaner.text(guide({ head, repoUrl, registry, subagents, trailers, usage, cleaning, terms: terms.length }), 'README.md'));
+  put('README.md', cleaner.text(guide({ head, repoUrl, registry, subagents, trailers, usage, cleaning, terms: terms.length, skills }), 'README.md'));
 
+  const searched = facts ?? machineFacts({ repo, home, user, logDirs, isPublic, ownIds: [...ownIds], allowMissing });
   const data = tarGz(files, Number(git(repo, 'show', '-s', '--format=%ct', 'HEAD').trim()));
-  const found = checkArchive(readTar(gunzipSync(data)), facts ?? machineFacts({ repo, home, user, logDirs, isPublic }));
+  const found = checkArchive(readTar(gunzipSync(data)), searched);
   if (found.length) {
     const error = new Error(`the second check found ${found.length} places that must not be in the archive; nothing was written`);
     error.found = found;
@@ -418,14 +435,14 @@ ${own.map((s) => `\`${s.id}\`, ${s.models?.join(', ') ?? NONE}:\n\n${s.commits_m
   writeFileSync(`${archive}.sha256`, `${sha256}  ${ARCHIVE}\n`);
   const others = git(repo, 'status', '--porcelain').split('\n').filter((l) => l.startsWith('??') && !l.startsWith('?? .claude/'));
   if (others.length) warn(`${others.length} untracked path(s) besides .claude/ are not part of the commit`);
-  return { archive, sha256, head, bytes: data.length, files: files.size, cleaning, trailers };
+  return { archive, sha256, head, bytes: data.length, files: files.size, cleaning, trailers, searched: searched.counts ?? {} };
 }
 
 function main(argv) {
   const opt = { logs: [] };
   for (let i = 0; i < argv.length; i += 2) {
     const name = argv[i].replace(/^--/, '');
-    if (!['commit', 'repo', 'repo-url', 'logs', 'out'].includes(name) || !argv[i].startsWith('--')) throw new Error(`unknown option ${argv[i]}`);
+    if (!['commit', 'repo', 'repo-url', 'logs', 'out', 'allow-missing'].includes(name) || !argv[i].startsWith('--')) throw new Error(`unknown option ${argv[i]}`);
     if (argv[i + 1] === undefined) throw new Error(`no value for ${argv[i]}`);
     if (name === 'logs') opt.logs.push(realpathSync(argv[i + 1])); else opt[name] = argv[i + 1];
   }
@@ -436,8 +453,10 @@ function main(argv) {
   const done = pack({
     repo, logDirs, taskDirs: defaultTaskDirs(repo, logDirs), out: resolve(opt.out ?? join(repo, 'agent-sessions')), commit: opt.commit, repoUrl: opt['repo-url'] ?? null,
     user: userInfo().username, home: homedir(), hosts: /^(localhost|mac|macbook.?(pro|air)?)$/i.test(host) ? [] : [host], warn: (m) => console.error(`pack: ${m}`),
+    machine: ownerNames({ home: homedir(), repo }), allowMissing: (opt['allow-missing'] ?? '').split(',').filter(Boolean),
   });
   console.log(`${done.archive}\ncommit  ${done.head}\nsha256  ${done.sha256}\nsize    ${done.bytes} bytes, ${done.files} files`);
+  for (const [kind, n] of Object.entries(done.searched)) console.log(`searched ${String(n).padStart(6)}  ${kind}`);
   for (const [kind, n] of Object.entries(done.cleaning.by_kind)) console.log(`cleaned ${String(n).padStart(7)}  ${kind}`);
   console.log(`kept    ${String(done.cleaning.screenshots.entries).padStart(7)}  screenshots (${done.cleaning.screenshots.distinct} different)`);
 }

@@ -191,7 +191,7 @@ test('an interruption is listed, and the idle time after it is not active time',
   ]));
   writeFileSync(join(logs, `${S1}.jsonl`), jsonl([note(13, 'failed')]));
   const s = byId(collectRegistry({ logDirs: [logs] }), 'aaa');
-  assert.deepEqual(s.interruptions, [{ at_utc: at(12), error: 'rate_limit', http_status: 429, resumed_at_utc: at(50) }]);
+  assert.deepEqual(s.interruptions, [{ at_utc: at(12), error: 'rate_limit', http_status: 429, message: 'limit', resumed_at_utc: at(50) }]);
   assert.equal(s.wall_clock_ms, 43000);
   assert.equal(s.active_ms, 5000);
   // "failed" was true before the restart only.

@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { createCleaner } from './clean.mjs';
 import { checkArchive, readTar } from './check-archive.mjs';
+import { learn } from './listing.mjs';
 import { pack } from './pack.mjs';
 
 // Every secret below is invented. They are put together here, so that no scanner takes them for real ones.
@@ -139,7 +140,7 @@ test('lists of skills, connectors and tools become a label with their number', (
 test('signatures and images stay, a foreign image does not', () => {
   const image = (id) => ({ type: 'tool_result', tool_use_id: id, content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUg' } }] });
   const c = cleaner({ foreignImages: new Set(['toolu_9']) });
-  const row = { type: 'assistant', message: { content: [{ type: 'thinking', thinking: '', signature: `Ab${USER}cd/+==` }] } };
+  const row = { type: 'assistant', message: { content: [{ type: 'thinking', thinking: '', signature: `Ab${USER}cd/+${'x'.repeat(100)}==` }] } };
   assert.deepEqual(JSON.parse(c.line(JSON.stringify(row), 'a')), row);
   const own = { type: 'user', message: { content: [image('toolu_8')] } };
   assert.deepEqual(JSON.parse(c.line(JSON.stringify(own), 'a')), own);
@@ -332,18 +333,29 @@ test('a pack with a blind cleaner fails and leaves no archive', () => {
   assert.equal(existsSync(join(s.out, 'agent-sessions.tar.gz')), false);
 });
 
+const MACHINE = 'd1ce5'.repeat(6);
+/** A home folder with the files that the second check reads, and a docker that answers without a daemon. */
+function computer(s, { docker = 'birdwatch-db-1\tbird/nest:1\tbirdwatch\t' } = {}) {
+  s.put(join(s.home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: ACCOUNT, organizationUuid: ORG, emailAddress: MAIL }, machineID: MACHINE }));
+  s.put(join(s.home, '.claude/settings.json'), JSON.stringify({ hooks: { Stop: [{ command: 'echo $NESTBOX_HOOK_PORT' }] } }));
+  const bin = join(s.home, 'bin'); s.put(join(bin, 'docker'), `#!/bin/sh\n[ "$1" = ps ] && printf '%b\\n' '${docker}'\nexit 0\n`);
+  chmodSync(join(bin, 'docker'), 0o755);
+  s.env.PATH = `${bin}:${process.env.PATH}`;
+}
+
 test('CLI: non-zero code when the second check finds something, zero after the cleaning is complete', () => {
   const s = stage();
   const cli = fileURLToPath(new URL('./pack.mjs', import.meta.url));
   const run = (...args) => spawnSync(process.execPath, [cli, '--repo', s.repo, '--logs', s.logs, ...args], { encoding: 'utf8', env: s.env });
-  // The name of another project is known to the machine, but not to the list for the cleaner.
-  writeFileSync(join(s.out, 'private-terms.txt'), '');
-  mkdirSync(join(s.home, 'birdwatch'));
+  // Only the second check reads this id of the computer; the cleaner learns it from the list.
+  appendFileSync(join(s.logs, `${SID}.jsonl`), lines([{ type: 'user', sessionId: SID, timestamp: at(61), message: { content: `seen ${MACHINE}` } }]));
+  writeFileSync(join(s.out, 'private-terms.txt'), 'something-else\n');
+  computer(s);
   const bad = run();
   assert.equal(bad.status, 1, bad.stderr);
   assert.match(bad.stderr, /second check/);
-  assert.ok(!/birdwatch/.test(bad.stderr + bad.stdout));
-  writeFileSync(join(s.out, 'private-terms.txt'), 'birdwatch\n');
+  assert.ok(!(bad.stderr + bad.stdout).includes(MACHINE));
+  writeFileSync(join(s.out, 'private-terms.txt'), `birdwatch\n${MACHINE}\n`);
   const good = run('--commit', s.right);
   assert.equal(good.status, 0, good.stderr);
   assert.equal(run('--commit', s.wrong).status, 1);
@@ -388,4 +400,211 @@ test('programs of the owner in a process list are labelled, those of the project
 test('names of installed plugins that the work did not use are labelled', () => {
   const out = cleaner().text('superpowers@claude-plugins-official birdcage@claude-plugins-official', 'a');
   assert.equal(out, 'superpowers@claude-plugins-official [УДАЛЕНО: инструмент коннектора]');
+});
+
+// ---- what describes the computer of the owner (all names are invented)
+
+const HOME = `/Users/${USER}`; const REPO = `${HOME}/Documents/repo`;
+const OTHER_SESSION = '99999999-9999-4999-8999-999999999999'; const OTHER_AGENT = `a${'9'.repeat(16)}`;
+const SAYING = 'Grows tomatoes on the balcony with weekly watering plans for every season';
+const machine = { names: ['nestbox.key', 'garden-plan', 'tomato-grower', 'Letter to bank.odt'], ids: [OTHER_SESSION, OTHER_AGENT], prefixes: ['NESTBOX'] };
+const call = (id, input, name = 'Bash') => answer(5, { type: 'tool_use', id, name, input });
+const learned = (rows, extra = {}) => learn({
+  sources: [{ name: `logs/${SID}.jsonl`, kind: 'log', data: Buffer.from(lines(rows)) }], home: HOME, repo: REPO, terms: ['birdwatch'], machine,
+  publicText: '+const port = 3100;\n+feat: idempotent task creation', ownIds: new Set([SID, 'abc']), ...extra,
+});
+const whole = (rows, extra) => {
+  const knowledge = learned(rows, extra); const c = cleaner({ machine: knowledge });
+  return { knowledge, out: rows.map((r) => c.line(JSON.stringify(r), 'a')), cleaner: c };
+};
+
+const LISTINGS = {
+  'home folder': ['ls -la ~', 'nestbox.key\nsomething unknown.doc\nrandom-thing'],
+  'home folder by its full path': [`cd ${REPO}; ls ${HOME}/Documents | head`, 'garden-plan\nsomething unknown'],
+  'home folder from a script': ["node -e 'console.log(fs.readdirSync(os.homedir()))'", 'something unknown'],
+  containers: ["docker ps -a --format '{{.Names}} {{.Status}}'", 'unknown-thing-1 Up 3 days\nexchange-load-api-1 Up 2 minutes'],
+  images: ['docker images', 'unknown/thing latest 123'],
+  volumes: ['docker volume ls -q', 'unknown_thing-data'],
+  programs: ['lsof -nP -iTCP -sTCP:LISTEN | sort', 'chessgame 127.0.0.1:99'],
+  processes: ['ps aux | head', 'me 1 /opt/unknown/thing'],
+  settings: ['cat ~/.claude/settings.json', '{"x":"unknown thing"}'],
+  'git settings': ['git config --global -l', 'alias.thing=unknown'],
+  environment: ['env | sort', 'THING=unknown'],
+  'raw logs': [`head -3 ${HOME}/.claude/projects/-x/y.jsonl`, 'unknown thing'],
+  'the archive': ['tar -xzOf agent-sessions/agent-sessions.tar.gz agent-sessions/README.md', 'unknown thing'],
+};
+for (const [kind, [command, output]] of Object.entries(LISTINGS)) {
+  test(`replaced as a whole: ${kind}`, () => {
+    const rows = [call('toolu_1', { command }), { ...result(6, 'toolu_1', output), toolUseResult: { stdout: output, stderr: '', interrupted: false } }];
+    const { out } = whole(rows); const row = JSON.parse(out[1]);
+    for (const text of [row.message.content[0].content, row.toolUseResult.stdout]) {
+      assert.match(text, /^\[УДАЛЕНО: результат со сведениями о компьютере \(.+\), \d+ знаков\]/);
+      assert.ok(!/unknown|chessgame|THING|nestbox|garden/i.test(text), text);
+    }
+    if (kind === 'containers') assert.match(row.message.content[0].content, /\nexchange-load-api-1 Up 2 minutes$/);
+    assert.equal(row.message.content[0].tool_use_id, 'toolu_1');
+    assert.equal(row.toolUseResult.interrupted, false);
+  });
+}
+
+test('a listing is recognised by its content when the command does not tell', () => {
+  for (const output of [
+    'nestbox.key\ngarden-plan\ntomato-grower\nother unknown', 'CONTAINER ID   IMAGE   COMMAND\n1234 unknown', JSON.stringify({ sessionId: OTHER_SESSION, x: 'unknown' }),
+  ]) {
+    const { out } = whole([call('toolu_1', { command: './x.sh' }), result(6, 'toolu_1', output)]);
+    assert.ok(!out[1].includes('unknown') && out[1].includes('результат со сведениями'), output);
+  }
+});
+
+test('an ordinary result stays, and lines of this project stay in a mixed one', () => {
+  const same = result(6, 'toolu_1', 'Tests  717 passed (717)\nconst a = 1;');
+  assert.deepEqual(JSON.parse(whole([call('toolu_1', { command: 'npm test' }), same]).out[1]), same);
+  const mixed = whole([call('toolu_1', { command: 'git log --oneline; docker ps' }), result(6, 'toolu_1', '1234abc feat: idempotent task creation\nconst port = 3100;\nzzz unknown')]);
+  assert.match(JSON.parse(mixed.out[1]).message.content[0].content, /знаков\]\n1234abc feat: idempotent task creation\nconst port = 3100;$/);
+});
+
+test('scripts that list, their output files and long saved results are covered', () => {
+  const rows = [
+    call('toolu_1', { command: "cat > /tmp/look.mjs <<'E'\nimport os from 'node:os'; list(os.homedir());\nE\nnode /tmp/look.mjs" }), result(6, 'toolu_1', 'unknown one'),
+    call('toolu_2', { command: 'node /tmp/look.mjs | head' }), { ...result(7, 'toolu_2', 'unknown two'), toolUseResult: { stdout: 'unknown two', persistedOutputPath: '/x/tool-results/b12345678.txt' } },
+    call('toolu_3', { command: 'docker ps > /tmp/ps-before.txt' }), result(8, 'toolu_3', 'ok'),
+    call('toolu_4', { command: 'sort /tmp/ps-before.txt' }), result(9, 'toolu_4', 'unknown four'),
+    call('toolu_5', { file_path: '/x/tool-results/b12345678.txt' }, 'Read'), result(10, 'toolu_5', 'unknown five'),
+  ];
+  const { out, cleaner: c } = whole(rows);
+  assert.ok(!out.join('\n').includes('unknown'), out.join('\n'));
+  assert.ok(!c.output('unknown six', 'f', 'b12345678.txt').includes('unknown'));
+});
+
+test('a command that searches the computer, or names something of it, is replaced', () => {
+  for (const command of [`grep -r tomato ${HOME}/.claude/projects`, 'for w in garden-plan x; do grep $w a; done', 'echo $NESTBOX_AGENT_PORT', "cat > /tmp/a.mjs <<'E'\nhomedir()\nE"]) {
+    const row = JSON.parse(whole([call('toolu_1', { command })]).out[0]);
+    assert.match(row.message.content[0].input.command, /^\[УДАЛЕНО: команда со сведениями о компьютере \(.+\), \d+ знаков\]$/, command);
+  }
+  const plain = call('toolu_1', { command: `cd ${REPO}; npm test; docker ps` });
+  assert.match(whole([plain]).out[0], /npm test; docker ps/);
+});
+
+test('later quotations are replaced, the rest of the message stays', () => {
+  const said = [
+    'Your container birdwatch-db is still up.', 'It is nestbox.key2 again.', 'See "Letter to bank.odt" there.', 'The hook uses NESTBOX_PANE_KEY here.',
+    `The log of ${OTHER_SESSION} is foreign.`, `Agent ${OTHER_AGENT} is foreign.`, 'unknown-other-1 Up 3 days',
+  ];
+  for (const s of said) {
+    const { out } = whole([{ type: 'assistant', message: { content: [{ type: 'text', text: `Tests pass.\n${s}\nCommit is ready.` }] } }]);
+    assert.equal(JSON.parse(out[0]).message.content[0].text, 'Tests pass.\n[УДАЛЕНО: сведения о компьютере]\nCommit is ready.', s);
+  }
+});
+
+test('a cut piece of a skill description is found without the heading of the list', () => {
+  const listing = { type: 'attachment', attachment: { type: 'skill_listing', content: `- tomato-grower: ${SAYING}`, names: ['tomato-grower'] } };
+  const piece = { type: 'user', message: { content: `x ${SAYING.slice(9, 60)} y` } };
+  const { out } = whole([listing, piece]);
+  assert.ok(!out.join('').includes('balcony'));
+});
+
+test('hook commands go, in an attachment and in a cut quotation', () => {
+  const text = 'if [ -z "${HOME-}" ]; then case "${OSTYPE-}" in msys*) echo $NESTBOX_PORT;; esac; fi';
+  for (const t of [text, text.slice(0, 40), JSON.stringify({ command: text }).slice(0, 60)]) assert.ok(!whole([{ type: 'user', message: { content: `## x ${t}` } }]).out[0].includes('-z'), t);
+});
+
+// The rules of the second check, each on its own.
+const facts = {
+  literals: [{ text: 'garden-plan', kind: 'file or folder of the owner', word: true }], isPublic: (v) => v === 'demopassword', ownIds: [SID], foreignIds: [OTHER_SESSION, OTHER_AGENT],
+  sayings: ['tomatoes on the balcony with weekly'], repoPlace: 'Documents/repo',
+};
+const seen = (text, name = 'a.txt') => checkArchive([{ name, data: Buffer.from(text) }], facts).map((f) => f.kind);
+const FOUND = {
+  'a path in the home folder': ['/Users/[пользователь]/nestbox.key', 'path in the home folder'],
+  'a path after a tilde': ['cat ~/private/nestbox.key', 'path in the home folder'],
+  'a hook command': ['if [ -z "${HOME-}" ]; then', 'hook command'],
+  'a description of a skill': [`x ${SAYING} y`, 'description of a private skill'],
+  'a foreign session': [`log ${OTHER_SESSION}`, 'session of another project'],
+  'an unknown session next to its word': ['sessionId: 88888888-8888-4888-8888-888888888888', 'session of another project'],
+  'a foreign agent': [`agent ${OTHER_AGENT}`, 'session of another project'],
+  'a name in hex': [Buffer.from('see garden-plan here').toString('hex'), 'file or folder of the owner'],
+  'a name in percent-encoding': ['?q=%67arden%2Dplan', 'file or folder of the owner'],
+  'an address in percent-encoding': [encodeURIComponent(MAIL), 'email'],
+  'an organisation id in a sentence': [`the organization of the user is ${ORG} now`, 'account or organisation id'],
+  'a password of letters only': [j('password: "', 'correcthorsebattery"'), 'password'],
+  'a spoken password of letters': [j('the password is ', 'correcthorsebattery'), 'password'],
+  'a password of digits only': [j('password = ', '"4815162342"'), 'password'],
+  'a name with a digit attached': ['garden-plan2', 'file or folder of the owner'],
+  'one foreign program': ['node 127.0.0.1:3100\nchessgame 127.0.0.1:99', 'another program'],
+  'a foreign container': ['unknown-thing-1 Up 3 days', 'container'],
+};
+for (const [what, [text, kind]] of Object.entries(FOUND)) {
+  test(`the second check finds ${what}`, () => {
+    assert.ok(seen(text).includes(kind), seen(text).join());
+    assert.ok(seen(JSON.stringify({ a: JSON.stringify({ b: text }) }), 'a.json').includes(kind), 'nested');
+  });
+}
+test('the second check reads a text under the name signature', () => {
+  assert.deepEqual(seen(JSON.stringify({ signature: `mail ${MAIL}` }), 'a.json'), ['email']);
+  assert.deepEqual(seen(JSON.stringify({ signature: `${'long text '.repeat(30)}${MAIL}` }), 'a.json'), ['email']);
+  assert.deepEqual(seen(JSON.stringify({ signature: 'Ab1/'.repeat(60) }), 'a.json'), []);
+});
+test('the second check leaves this project alone', () => {
+  for (const t of [
+    '/Users/[пользователь]/Documents/repo/src/a.ts', '/Users/[пользователь]/.nvm/versions/node', 'node 127.0.0.1:3100\npostgres [::1]:5432', 'exchange-load-api-1 Up 3 minutes',
+    `"sessionId":"${SID}"`, 'password: string;', 'password: "demopassword"', 'the session 88888888-8888-4888-8888-888888888888', '?q=%D0%B0',
+  ]) assert.deepEqual(seen(t), [], t);
+});
+
+test('an empty list of private terms is refused', () => {
+  const s = stage();
+  writeFileSync(join(s.out, 'private-terms.txt'), '# nothing\n\n');
+  assert.throws(() => pack(options(s)), /empty/);
+});
+
+test('CLI: the pack stops when the computer cannot be asked, unless that is allowed', () => {
+  const cli = fileURLToPath(new URL('./pack.mjs', import.meta.url));
+  for (const [source, spoil] of [
+    ['docker', (s) => writeFileSync(join(s.home, 'bin/docker'), '#!/bin/sh\nexit 1\n')],
+    ['account', (s) => writeFileSync(join(s.home, '.claude.json'), '{')],
+    ['settings', (s) => writeFileSync(join(s.home, '.claude/settings.json'), '{')],
+  ]) {
+    const s = stage(); computer(s); spoil(s);
+    const run = (...args) => spawnSync(process.execPath, [cli, '--repo', s.repo, '--logs', s.logs, ...args], { encoding: 'utf8', env: s.env });
+    const stopped = run();
+    assert.equal(stopped.status, 1); assert.match(stopped.stderr, new RegExp(`cannot read: ${source}`));
+    assert.match(stopped.stderr, /WARNING: no --repo-url/);
+    const allowed = run('--allow-missing', source, '--repo-url', 'https://example.com/x.git');
+    assert.equal(allowed.status, 0, allowed.stderr);
+    assert.ok(!/WARNING/.test(allowed.stderr));
+    assert.match(allowed.stdout, /searched +\d+ {2}account/);
+    assert.ok(!CORE.some((c) => (allowed.stdout + allowed.stderr).replaceAll(s.home, '').includes(c)));
+  }
+});
+
+test('the guide names the weekly limit and the child started by a skill', () => {
+  const s = stage();
+  appendFileSync(join(s.logs, SID, 'subagents', 'agent-abc.jsonl'), lines([
+    { type: 'assistant', timestamp: at(30), isApiErrorMessage: true, error: 'rate_limit', apiErrorStatus: 429, message: { model: '<synthetic>', content: [{ type: 'text', text: "You've hit your weekly limit" }] } },
+  ]));
+  s.put(join(s.logs, SID, 'subagents', 'agent-abd.jsonl'), lines([{ type: 'user', timestamp: at(31), agentId: 'abd', sessionId: SID, message: { content: 'x' } }]));
+  s.put(join(s.logs, SID, 'subagents', 'agent-abd.meta.json'), JSON.stringify({ description: '/code-review' }));
+  s.put(join(s.logs, SID, 'subagents', 'agent-abd.forked-skill.json'), JSON.stringify({ skillName: 'code-review' }));
+  const text = open(pack(options(s)).archive).get('README.md');
+  assert.match(text, /недельный лимит/);
+  assert.match(text, /`abd` \(\/code-review\) запущен навыком `code-review`/);
+});
+
+test('a folder into which the archive was unpacked counts as the archive', () => {
+  const { out } = whole([
+    call('toolu_1', { command: 'mkdir /tmp/archive-look; tar -xzf agent-sessions/agent-sessions.tar.gz -C /tmp/archive-look' }), result(6, 'toolu_1', 'ok then'),
+    call('toolu_2', { command: 'A=/tmp/archive-look; python3 /tmp/ctx.py $A 5' }), result(7, 'toolu_2', 'unknown thing'),
+    call('toolu_3', { command: 'cd /tmp/x/agent-sessions; ls' }), result(8, 'toolu_3', 'unknown thing'),
+    call('toolu_4', { command: 'cat scripts/agent-sessions/collect.mjs' }), result(9, 'toolu_4', 'some code'),
+  ]);
+  assert.ok(!out.join('').includes('unknown thing'));
+  assert.ok(out[7].includes('some code'));
+});
+
+test('in a session that worked on the logs themselves only lines of this project stay', () => {
+  const rows = [];
+  for (let i = 0; i < 10; i++) rows.push(call(`toolu_a${i}`, { command: `head -1 ${HOME}/.claude/projects/x/${i}.jsonl` }), result(6, `toolu_a${i}`, 'x'));
+  rows.push(call('toolu_b', { command: 'python3 /tmp/s.py strange words' }), result(7, 'toolu_b', 'strange thing\nconst port = 3100;'));
+  const { out } = whole(rows); const text = out.slice(-2).join('\n');
+  assert.ok(!text.includes('strange'), text); assert.ok(text.includes('const port = 3100;'));
 });

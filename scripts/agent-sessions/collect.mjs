@@ -55,7 +55,7 @@ function readLog(file) {
         asked = null;
         idle = !answer || row.message?.stop_reason === 'end_turn' || blocks(row).some((b) => b.name === 'SubagentHandback');
         if (!answer) {
-          log.interruptions.push({ at_utc: row.timestamp, error: row.error ?? null, http_status: row.apiErrorStatus ?? null, resumed_at_utc: null });
+          log.interruptions.push({ at_utc: row.timestamp, error: row.error ?? null, http_status: row.apiErrorStatus ?? null, message: blocks(row).map((b) => b.text ?? '').join(' ').trim() || null, resumed_at_utc: null });
         }
       }
       if (!log.first || row.timestamp < log.first) log.first = row.timestamp;
