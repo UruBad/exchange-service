@@ -73,6 +73,46 @@ test('режим для одной темы: ограничение видно',
   await expect(mode(panel, 'Потеря события')).not.toContainText('только для');
 });
 
+test('тема не теряется, когда режим выключают и включают, и об этом сказано', async ({
+  panel,
+  stack,
+}) => {
+  await emulatorOf(stack).turnOn('delay_event', 2, { ms: 1500, title: 'Чужая тема' });
+  const row = mode(panel, 'Задержка события');
+  await expect(toggle(panel, 'Задержка события')).toBeChecked();
+  await toggle(panel, 'Задержка события').click();
+  await expect(toggle(panel, 'Задержка события')).not.toBeChecked();
+  await expect(row).toContainText('Включится только для заданий с темой «Чужая тема»');
+  await panel.reload();
+  await expect(row).toContainText('Включится только для заданий с темой «Чужая тема»');
+  await toggle(panel, 'Задержка события').click();
+  await expect(row).toContainText('только для заданий с темой «Чужая тема»');
+  await expect(toggle(panel, 'Задержка события')).toBeChecked();
+
+  await panel.getByRole('button', { name: 'Выключить все сбои' }).click();
+  await expect(row).not.toContainText('Чужая тема');
+  await toggle(panel, 'Задержка события').click();
+  await expect(row).toContainText('Действует');
+  await expect(row).not.toContainText('Чужая тема');
+});
+
+test('включить и сразу выключить, пока команда выполняется: выключен', async ({ panel }) => {
+  const sent: unknown[] = [];
+  await panel.route('**/control/failure-modes/**', async (route) => {
+    sent.push(route.request().postDataJSON().enabled);
+    await new Promise((ok) => setTimeout(ok, 700));
+    await route.continue();
+  });
+  const button = toggle(panel, 'Потеря события');
+  await button.click();
+  await button.click();
+  await expect.poll(() => sent).toEqual([true, false]);
+  await expect(told(panel)).toHaveText('«Потеря события»: выключен.');
+  await expect(button).not.toBeChecked();
+  await button.click(); // nothing of the two clicks is remembered
+  await expect(button).toBeChecked();
+});
+
 test('нажатия во время команды не пропадают, «Выключить все сбои» действует всегда', async ({
   panel,
 }) => {

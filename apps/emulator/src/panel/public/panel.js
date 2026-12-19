@@ -78,11 +78,12 @@ function buildMode({ kind, params }) {
     delay = input;
     fields.append(label);
   }
-  const row = { toggle, state, uses, delay, fields };
+  // wanted: what the last click asks for while its command waits; title: the only one it affects
+  const row = { toggle, state, uses, delay, fields, wanted: null, title: undefined };
   fields.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter') return;
     event.preventDefault(); // a form with one field would send itself
-    if (toggle.getAttribute('aria-checked') === 'false') switchMode(kind, row);
+    if (!isOn(row)) switchMode(kind, row);
   });
   toggle.addEventListener('click', () => switchMode(kind, row));
   rows.set(kind, row);
@@ -98,32 +99,42 @@ function buildMode({ kind, params }) {
     ),
   );
 }
-function switchMode(kind, { toggle, uses, delay, fields }) {
-  const enabled = toggle.getAttribute('aria-checked') === 'false';
+/** After the commands that still wait, so that the second of two quick clicks turns it back. */
+const isOn = ({ toggle, wanted }) =>
+  wanted?.enabled ?? toggle.getAttribute('aria-checked') === 'true';
+
+function switchMode(kind, row) {
+  const { uses, delay, fields } = row;
+  const enabled = !isOn(row);
   if (enabled && !fields.reportValidity()) return;
-  const body = enabled
-    ? {
-        enabled,
-        remaining: uses.value === '' ? null : Number(uses.value),
-        params: delay ? { ms: Math.round(Number(delay.value) * 1000) } : {},
-      }
-    : { enabled, remaining: null };
+  const params = {
+    ...(enabled && delay && { ms: Math.round(Number(delay.value) * 1000) }),
+    ...(row.title && { title: row.title }),
+  };
+  const remaining = enabled && uses.value !== '' ? Number(uses.value) : null;
   const name = (MODES[kind] ?? [kind])[0];
+  const wanted = { enabled };
+  row.wanted = wanted;
   command(
-    () => call('PUT', `/control/failure-modes/${kind}`, body),
+    () => call('PUT', `/control/failure-modes/${kind}`, { enabled, remaining, params }),
     `«${name}»: ${enabled ? 'включён' : 'выключен'}.`,
-  );
+  ).then(() => {
+    if (row.wanted === wanted) row.wanted = null;
+  });
 }
 
 function showMode({ kind, enabled, remaining, params }) {
-  const { toggle, state, uses, delay } = rows.get(kind);
+  const row = rows.get(kind);
+  const { toggle, state, uses, delay } = row;
+  row.title = params.title;
   toggle.setAttribute('aria-checked', String(enabled));
   setText(toggle, enabled ? 'Включён' : 'Выключен');
   const left = remaining === null ? 'до выключения' : `осталось раз: ${remaining}`;
   const wait = params.ms ? `, задержка ${params.ms / 1000} с` : '';
-  const used = !enabled && remaining === 0 ? 'Сработал столько раз, сколько просили.' : '';
-  const only = params.title ? `, только для заданий с темой «${params.title}»` : '';
-  setText(state, enabled ? `Действует: ${left}${wait}${only}` : used);
+  const used = remaining === 0 ? 'Сработал столько раз, сколько просили. ' : '';
+  const only = params.title ? `только для заданий с темой «${params.title}»` : '';
+  const next = only && `Включится ${only}. Снять ограничение: «Выключить все сбои».`;
+  setText(state, enabled ? `Действует: ${left}${wait}${only && `, ${only}`}` : `${used}${next}`);
   for (const input of [uses, delay]) if (input) input.readOnly = enabled;
 }
 
@@ -211,6 +222,12 @@ let last = Promise.resolve();
  */
 function command(run, done) {
   last = last.then(() => perform(run, done));
+  return last;
+}
+/** For commands about all modes: what was asked of one of them before no longer counts. */
+function commandForAll(run, done) {
+  for (const row of rows.values()) row.wanted = null;
+  command(run, done);
 }
 async function perform(run, done) {
   try {
@@ -225,13 +242,13 @@ async function perform(run, done) {
 
 for (const button of document.querySelectorAll('[data-scenario]')) {
   button.addEventListener('click', () =>
-    command(
+    commandForAll(
       () => call('POST', `/control/scenarios/${button.dataset.scenario}`, {}),
       `Сценарий «${button.textContent}» включён. Теперь создайте задание в приложении.`,
     ),
   );
 }
 byId('all-off').addEventListener('click', () =>
-  command(() => call('DELETE', '/control/failure-modes'), 'Все сбои выключены.'),
+  commandForAll(() => call('DELETE', '/control/failure-modes'), 'Все сбои выключены.'),
 );
 refresh();

@@ -213,7 +213,8 @@ const QUARANTINED: Example = {
   // the broken message has arrived; the outcome came another way, with a reconciliation
   reached: (card) => isFinal(card) && card.external?.garbled_events.includes('delivered') === true,
   missed: ({ external }) =>
-    /succeeded|failed/.test(external?.status ?? '') && external?.garbled_events.length === 0,
+    /succeeded|failed/.test(external?.status ?? '') &&
+    external?.garbled_events.every((status) => status === 'undelivered') === true,
   note: 'само задание выполнено, результат принесла сверка, сообщение ждёт в очереди',
 };
 const acceptedWithoutFailure = (card: Card) => card.delivery === 'accepted';
@@ -310,16 +311,24 @@ const MODE_NAMES: Record<string, string> = {
 const OUR_TITLES = new Set(
   [NEEDS_HELP, RELEASED, WAITS, OVERDUE, ACCEPTED, QUARANTINED].map((e) => e.content.title),
 );
-const isOurs = ({ params }: Mode) => params.title !== undefined && OUR_TITLES.has(params.title);
+/** How this script leaves a mode it has turned off: a person's "off" has no uses left over. */
+const OFF_FOR_NOW = 1_000_000;
+/** As this script has left it, or as one of its examples has used it up; nobody has touched it. */
+const isOurs = ({ enabled, remaining, params }: Mode) =>
+  params.title !== undefined && OUR_TITLES.has(params.title)
+    ? enabled || remaining === 0
+    : !enabled && remaining === OFF_FOR_NOW;
 const namesOf = (modes: Iterable<Mode>) =>
   [...modes].map(({ kind }) => `«${MODE_NAMES[kind] ?? kind}»`).join(', ');
 
 /** What a person had turned on, as it was when the seed took its place. */
 const paused = new Map<string, Mode>();
+/** Those of them that have been turned on again. */
+const restored = new Map<string, Mode>();
 
 const readModes = async () => (await expectOk('GET', MODES)).body as Mode[];
 const turnOff = (kind: string) =>
-  expectOk('PUT', `${MODES}/${kind}`, { enabled: false, remaining: null });
+  expectOk('PUT', `${MODES}/${kind}`, { enabled: false, remaining: OFF_FOR_NOW });
 
 /** A failure for every task would spoil the examples; one for another title does not matter. */
 async function pauseOthers() {
@@ -338,7 +347,11 @@ async function pauseOthers() {
 
 async function arm({ kind, remaining, ms }: Failure, title: string) {
   const current = (await readModes()).find((mode) => mode.kind === kind);
-  if (current?.enabled && !isOurs(current)) paused.set(kind, current);
+  if (current && !isOurs(current)) {
+    // a person has touched it since: what counts is how they have left it
+    if (current.enabled) paused.set(kind, current);
+    else paused.delete(kind);
+  }
   const params = { title, ...(ms && { ms }) };
   await expectOk('PUT', `${MODES}/${kind}`, { enabled: true, remaining, params });
 }
@@ -348,7 +361,7 @@ async function disarm({ kind }: Failure) {
   if (current && isOurs(current)) await turnOff(kind);
 }
 
-/** Leaves the modes as they were before the run. What a person has turned on since then stays. */
+/** Leaves the modes as they were before the run. What a person has changed since then stays. */
 async function restoreModes() {
   const send = async (method: string, path = '', body?: object) => {
     const reply = await request(method, `${MODES}${path}`, body);
@@ -356,14 +369,15 @@ async function restoreModes() {
     return reply.body;
   };
   for (const mode of (await send('GET')) as Mode[]) {
-    const { enabled, remaining, params } = paused.get(mode.kind) ?? {
+    if (!isOurs(mode)) continue;
+    const before = paused.get(mode.kind);
+    const { enabled, remaining, params } = before ?? {
       enabled: false,
       remaining: null,
       params: {},
     };
-    if (isOurs(mode) || (enabled && !mode.enabled)) {
-      await send('PUT', `/${mode.kind}`, { enabled, remaining, params });
-    }
+    await send('PUT', `/${mode.kind}`, { enabled, remaining, params });
+    if (before) restored.set(mode.kind, before);
   }
 }
 
@@ -533,13 +547,14 @@ async function main(): Promise<number> {
         : `Не получилось: ${err instanceof Error ? err.message : err}. Запуск можно повторить.`,
     );
   }
-  const restored = await restoreForSure();
-  if (!restored) {
+  const cleared = await restoreForSure();
+  if (!cleared) {
     console.error(`Сбои для примеров могли остаться включёнными: проверьте панель ${EMULATOR}`);
-    if (paused.size > 0) console.error(`Включите снова сами: ${namesOf(paused.values())}`);
+    const left = [...paused.values()].filter(({ kind }) => !restored.has(kind));
+    if (left.length > 0) console.error(`Включите снова сами: ${namesOf(left)}`);
     return code || 1;
   }
-  const back = paused.size > 0 ? ` Снова включены ваши: ${namesOf(paused.values())}.` : '';
+  const back = restored.size > 0 ? ` Снова включены ваши: ${namesOf(restored.values())}.` : '';
   console.log(`Сбои, нужные для примеров, выключены.${back}`);
   return code;
 }

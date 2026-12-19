@@ -368,6 +368,46 @@ describe('npm run demo:seed', () => {
     expect((await set()).filter((m) => m.kind !== 'hold_response')).toEqual(before);
   });
 
+  test('сбои, которые человек выключил или израсходовал за это время, не возвращаются', async () => {
+    const off = (kind: string) => control('PUT', kind, { enabled: false, remaining: null });
+    for (const kind of ['drop_event', 'duplicate_event', 'reorder_events', 'delay_event'] as const)
+      await turnOn(kind, 5, kind === 'delay_event' ? { ms: 1 } : undefined);
+    await turnOn('unavailable', null); // the seed needs this one itself
+    const run = startSeed();
+    await expect.poll(run.output, { interval: 20 }).toContain('На время заполнения выключены');
+    await expect.poll(modesOn, { interval: 20 }).toEqual(['slow_execution']);
+    await off('drop_event');
+    await turnOn('duplicate_event', 1);
+    const boris = await loginAs(stack, 'boris');
+    const own = { title: 'Своё', object_code: 'OBJ-1001', instructions: 'Работа' };
+    await boris.post('/api/tasks', { ...own, idempotency_key: randomUUID() });
+    await expect.poll(modesOn, { interval: 20 }).not.toContain('duplicate_event');
+    await turnOn('unavailable', null);
+    await off('unavailable');
+    const { code, output } = await run.ended;
+    expect(code, output).toBe(0);
+    expect(await modesOn()).toEqual(['delay_event', 'reorder_events']);
+    expect(output).toContain('Снова включены ваши: «Задержка события», «Нарушение порядка».');
+  });
+
+  test('неразборчивое сообщение прошлого запуска не дошло: делается другое, а не вечное ожидание', async () => {
+    const lost = await createAsAnna(keyOf('Неразобранное сообщение'), {
+      title: 'Диагностика вентиляции',
+      object_code: 'OBJ-1009',
+      instructions: 'Измерить расход воздуха в трёх точках.',
+    });
+    await expect
+      .poll(() => sql(`SELECT 1 FROM operations WHERE execution = 'succeeded'`))
+      .toHaveLength(1);
+    await stack.emulatorDb.query(
+      `UPDATE outgoing_events SET body = '{', status = 'undelivered' WHERE version = 3`,
+    );
+    const output = await seed();
+    expect(output).not.toContain(lost);
+    expect(await tasksOfAnna()).toHaveLength(12);
+    expect(await missing()).toEqual([]);
+  });
+
   test('отклонённое уже исправил человек: его исправление и есть пример', async () => {
     const rejected = await createAsAnna(keyOf('Отклонено'), {});
     await expect

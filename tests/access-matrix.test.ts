@@ -211,6 +211,10 @@ describe('T-10: кто что может', () => {
     const nest = await ofNest((bare) => bare.useStaticAssets(webDir));
     const own = ['securityHeaders', 'rawParser', 'jsonParser', 'screenOfWebApp'];
     expect(withoutRoute()).toEqual([...nest, ...own].sort());
+    // sorted above because of Nest's own; ours stand in this order, all of them before the routes
+    const order = layers().map(({ name, route }) => (route ? 'a route' : name));
+    expect(order.filter((name) => own.includes(name))).toEqual(own);
+    expect(order.indexOf('a route')).toBeGreaterThan(order.lastIndexOf('screenOfWebApp'));
   });
 
   test('у процесса доставки открыты только проверки здоровья', async () => {
