@@ -45,6 +45,8 @@ const thresholds = {
   'http_req_duration{type:write}': ['p(95)<500'],
   'errors{scenario:people}': ['rate<0.01'],
   'http_req_failed{scenario:people}': ['rate<0.01'],
+  // 20 people make 20 requests a second; far fewer would mean that the load was not there
+  'http_reqs{scenario:people}': [`count>=${Math.floor(SECONDS * 17)}`],
 };
 // these are always true: only a metric with a threshold is in the summary by its tag
 for (const kind of [...Object.values(KINDS).flat(), 'login']) {
@@ -157,7 +159,7 @@ class Listing {
   constructor(path, time, oldestFirst = false) {
     Object.assign(this, { path, time, oldestFirst, cursor: null, filter: {} });
   }
-  page(kind, filter, rowProblem) {
+  page(kind, filter, rowProblem, pageProblem) {
     const next = filter === null;
     if (!next) Object.assign(this, { filter, rowProblem, seen: {}, last: null });
     const params = { ...this.filter, limit: LIMIT, cursor: next ? this.cursor : null };
@@ -173,6 +175,7 @@ class Listing {
         const wrong = this.rowProblem?.(item);
         if (wrong) return `${wrong}: ${item.id}`;
       }
+      return pageProblem?.(items);
     });
     this.cursor = ok ? body.next_cursor : null;
     return ok ? body : { items: [] };
@@ -226,26 +229,22 @@ function initiator(me) {
   };
   const lists = {
     tasks_first: () => {
-      const { items } = tasks.page('tasks_first', {}, taskProblem);
       // only this session creates tasks of this person
-      if (newest && items.length > 0 && items[0].id !== newest) {
-        errors.add(true, { kind: 'tasks_first' });
-        log({ wrong: 'созданное задание не первое в списке', newest });
-      }
-      return items;
+      const newestFirst = (items) =>
+        newest && items[0]?.id !== newest ? `созданное задание не первое: ${newest}` : undefined;
+      return tasks.page('tasks_first', {}, taskProblem, newestFirst).items;
     },
     tasks_next: () => (tasks.cursor ? tasks.page('tasks_next', null).items : lists.tasks_first()),
     tasks_search: () => {
       const own = newest && chance(0.2) ? known[newest] : null;
       const q = own ? own.title.slice(-13) : pick(WORDS);
-      const { items } = tasks.page('tasks_search', { q }, (item) =>
-        contains(item, q) ? taskProblem(item) : 'не подходит под поиск',
-      );
-      if (own && !items.some(({ id }) => id === newest)) {
-        errors.add(true, { kind: 'tasks_search' });
-        log({ wrong: 'поиск не нашёл своё задание', newest });
-      }
-      return items;
+      return tasks.page(
+        'tasks_search',
+        { q },
+        (item) => (contains(item, q) ? taskProblem(item) : 'не подходит под поиск'),
+        (items) =>
+          own && !items.some(({ id }) => id === newest) ? `не нашлось ${newest}` : undefined,
+      ).items;
     },
     tasks_state: () => {
       const state = pick(STATES);
@@ -493,11 +492,16 @@ function operator() {
     readCard(id, item.type === 'discrepancy' ? 0 : item.row_version);
   };
 
+  /** A release is also refused for a new discrepancy, which does not raise the version. */
+  const isFresh = ({ row_version, seen_discrepancies: seen }, current) =>
+    current.row_version !== row_version ||
+    Boolean(seen && current.open_discrepancies.some((id) => !seen.includes(id)));
   /** A refusal is right if somebody has been faster, and then it shows the fresh state. */
   const command = (kind, path, body, problem) =>
     call(kind, 'POST', path, body, (status, answer) => {
       if (status === 409 && ['STALE', 'NOT_ALLOWED', 'ALREADY_RUNNING'].includes(answer.code)) {
         if (!answer.current) return 'в отказе нет свежего состояния';
+        if (answer.code === 'STALE' && !isFresh(body, answer.current)) return 'версия прежняя';
         expected409.add(1, { code: answer.code });
         return;
       }
@@ -575,8 +579,11 @@ function operator() {
         if (results.map((r) => r.id).join() !== items.map((i) => i.id).join()) return 'не те';
         const refused = results.filter((r) => !r.ok);
         batchRefused.add(refused.length);
-        const bad = refused.find((r) => !['STALE', 'NOT_ALLOWED'].includes(r.code));
-        return bad && `в списке ${bad.code}`;
+        const sent = new Map(items.map((i) => [i.id, i]));
+        const bad = refused.find((r) =>
+          r.code === 'STALE' ? !isFresh(sent.get(r.id), r) : r.code !== 'NOT_ALLOWED',
+        );
+        return bad && `в списке ${bad.code}, версия ${bad.row_version}`;
       },
     );
     return true;

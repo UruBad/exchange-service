@@ -5,7 +5,7 @@
  */
 import { readFile } from 'node:fs/promises';
 import type { Pool } from 'pg';
-import { openStand, sleep } from './stand.js';
+import { openStand, SEEDED_TASKS, sleep } from './stand.js';
 
 const DEADLINE_S = Number(process.env.CHECK_DEADLINE_S || 300);
 const SHOWN = 5;
@@ -163,6 +163,14 @@ async function main() {
     during.length,
   );
 
+  const unanswered = during.filter((t) => !listed.has(t.id) && told.unknown.has(t.idempotency_key));
+  const total = SEEDED_TASKS + listed.size + unanswered.length;
+  report(
+    'заданий не столько, сколько записано до нагрузки и создано за неё',
+    tasks.length === total ? [] : [{ есть: tasks.length, должно_быть: total }],
+    total,
+  );
+
   // Both databases, the seeded rows too
   report(
     'потеряна операция задания',
@@ -180,17 +188,52 @@ async function main() {
     theirs.length,
   );
   const ours = during.filter((t) => t.operation_id !== null);
-  report(
-    'итог нового задания у сторон разный',
-    ours.filter((t) => {
-      const o = theirsById.get(t.operation_id as string);
-      const times = executed.get(t.id) ?? 0;
-      const final = t.execution === 'succeeded' || t.execution === 'failed';
-      if (!final) return times > 0 || o !== undefined;
-      return times !== 1 || o?.reference !== t.id || o.status !== t.execution || o.act !== t.act;
-    }),
-    ours.length,
+  const isNew = new Set(ours.map((t) => t.id));
+  const kinds = groupBy(
+    await rows<{ operation_id: string; kind: string }>(
+      app,
+      'SELECT DISTINCT operation_id, kind FROM discrepancies WHERE operation_id IS NOT NULL',
+    ),
+    (d) => d.operation_id,
   );
+  /** Only a seeded operation may differ, and only in the way its discrepancy says. */
+  const known = (t: Task, kind: string) =>
+    !isNew.has(t.id) && (kinds.get(t.operation_id as string) ?? []).some((d) => d.kind === kind);
+  const differs = (t: Task) => {
+    const o = theirsById.get(t.operation_id as string);
+    const times = executed.get(t.id) ?? 0;
+    if (known(t, 'content_mismatch')) return times > 0 || t.delivery === 'accepted';
+    if (known(t, 'missing_externally')) return times > 0 || o !== undefined;
+    if (t.delivery !== 'accepted') return times > 0 || o !== undefined;
+    if (o?.reference !== t.id) return true;
+    if (t.execution !== 'succeeded' && t.execution !== 'failed') {
+      return times > 0 || isNew.has(t.id) || o.status !== t.execution;
+    }
+    if (times !== 1) return true;
+    if (known(t, 'contradiction')) return o.status === t.execution;
+    return o.status !== t.execution || o.act !== t.act;
+  };
+  report('итог нового задания у сторон разный', ours.filter(differs), ours.length);
+  const touched = new Set(
+    (
+      await rows<{ id: string }>(
+        app,
+        `SELECT DISTINCT operation_id AS id FROM audit_log
+         WHERE actor_kind = 'user' AND action <> 'task_created' AND operation_id IS NOT NULL
+           AND at >= $1`,
+        [new Date(firstAt)],
+      )
+    ).map((r) => r.id),
+  );
+  const seeded = tasks.filter((t) => t.operation_id !== null && !isNew.has(t.id));
+  const acted = seeded.filter((t) => touched.has(t.operation_id as string));
+  report(
+    'итог задания, с которым работал оператор, у сторон разный',
+    acted.filter(differs),
+    acted.length,
+  );
+  const others = seeded.filter((t) => !touched.has(t.operation_id as string));
+  report('итог остальных прежних заданий у сторон разный', others.filter(differs), others.length);
   const stuck = await rows(
     app,
     `SELECT o.id, o.task_id, o.delivery, o.execution, o.control FROM operations o
@@ -231,6 +274,15 @@ async function main() {
   );
   console.log('Отправки новых заданий, принятые эмулятором:', sends);
   const recent = [new Date(firstAt)];
+  const [queue] = await rows<{ n: number }>(
+    app,
+    `SELECT ((SELECT count(*) FROM operations WHERE delivery = 'needs_help' AND control = 'active')
+       + (SELECT count(*) FROM discrepancies d LEFT JOIN operations o ON o.id = d.operation_id
+          WHERE d.status = 'open' AND o.control IS DISTINCT FROM 'released')
+       + (SELECT count(*) FROM inbox_events
+          WHERE disposition = 'quarantined' AND closed_at IS NULL))::int AS n`,
+  );
+  console.log('Осталось строк в очереди оператора:', queue?.n);
   console.log(
     'Сверки с начала нагрузки:',
     (

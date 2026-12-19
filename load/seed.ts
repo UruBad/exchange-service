@@ -11,7 +11,7 @@ import { withTx } from '../apps/api/src/db/tx.js';
 import { canonical } from '../apps/api/src/exchange/canonical.js';
 import { takeRunLock } from '../apps/api/src/reconcile/run-lock.js';
 import { contentHash, similarityHash } from '../apps/api/src/tasks/content.js';
-import { openStand, sleep } from './stand.js';
+import { openStand, SEEDED_TASKS, sleep } from './stand.js';
 
 const INITIATORS = 20;
 const OPERATORS = 2;
@@ -692,6 +692,7 @@ async function main() {
       ...{ compared: emulator.operations.length, fixed: 0, opened: 0 },
     });
   }
+  if (app.tasks.length !== SEEDED_TASKS) throw new Error(`Вышло заданий: ${app.tasks.length}`);
   byTime(app.tasks, 'created_at');
   byTime(app.operations, 'created_at');
   byTime(app.audit_log, 'at');

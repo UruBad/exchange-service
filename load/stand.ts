@@ -29,4 +29,7 @@ async function open(name: string, fallback: string): Promise<Pool> {
   return pool;
 }
 
+/** What seed.ts writes and check.ts looks for again. */
+export const SEEDED_TASKS = 5000;
+
 export const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
