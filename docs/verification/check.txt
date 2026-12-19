@@ -1,0 +1,266 @@
+
+> exchange-service@0.1.0 check
+> npm run lint && npm run typecheck && npm run test && npm run test:scripts && npm run test:e2e
+
+
+> exchange-service@0.1.0 lint
+> biome check .
+
+Checked 185 files in 90ms. No fixes applied.
+
+> exchange-service@0.1.0 typecheck
+> tsc --noEmit
+
+
+> exchange-service@0.1.0 test
+> vitest run
+
+
+ RUN  v5.1.2 <папка клона>
+
+
+ Test Files  22 passed (22)
+      Tests  717 passed (717)
+   Start at  21:24:09
+   Duration  150.69s (tests 99%, import 1%)
+
+
+> exchange-service@0.1.0 test:scripts
+> node --test scripts/agent-sessions/collect.test.mjs scripts/agent-sessions/pack.test.mjs
+
+✔ repeated rows of one API message are counted once (3.397833ms)
+✔ session carries version, model, title, start and end (1.207791ms)
+✔ tool calls are counted by name together with failures (1.002791ms)
+✔ subagents point at the session or the agent that launched them (1.0335ms)
+✔ a subagent launch that failed without a log is still listed (1.002833ms)
+✔ missing values are null with a stated reason, never zero (0.915ms)
+✔ an unreadable line is reported and does not stop the run (0.860791ms)
+✔ messages copied into another log are counted once in totals (0.972459ms)
+✔ commits are linked by the Session-Id trailer (0.890916ms)
+✔ CLI writes the registry and leaves the logs byte for byte intact (50.328834ms)
+✔ CLI refuses to write inside the log directory (27.732833ms)
+✔ the outcome of a background subagent comes from its task notification (1.484333ms)
+✔ rows copied from the parent do not move the start of a subagent (0.921875ms)
+✔ an interruption is listed, and the idle time after it is not active time (1.085625ms)
+✔ the time between the end of an answer and the next prompt is idle (0.919917ms)
+✔ cleaned in every form: anthropic key (5.494125ms)
+✔ cleaned in every form: github token (1.165ms)
+✔ cleaned in every form: aws key (1.1585ms)
+✔ cleaned in every form: jwt (1.008833ms)
+✔ cleaned in every form: private key (1.095625ms)
+✔ cleaned in every form: authorization header (1.661416ms)
+✔ cleaned in every form: basic authorization (1.031917ms)
+✔ cleaned in every form: cookie (1.126917ms)
+✔ cleaned in every form: set-cookie (1.131625ms)
+✔ cleaned in every form: password in the environment (1.021583ms)
+✔ cleaned in every form: password in JSON (0.983541ms)
+✔ cleaned in every form: password in a URL (0.937584ms)
+✔ cleaned in every form: email (0.936042ms)
+✔ cleaned in every form: account id (1.084375ms)
+✔ cleaned in every form: organisation id (0.982458ms)
+✔ cleaned in every form: user in a path (1.224375ms)
+✔ cleaned in every form: path of another project (1.020125ms)
+✔ cleaned in every form: another project (0.96225ms)
+✔ unicode escapes do not hide an address (0.139375ms)
+✔ nested JSON stays JSON after the cleaning (0.451917ms)
+✔ demonstration passwords, code and ordinary words stay (0.138958ms)
+✔ the user name gets the same label everywhere, the author name stays (0.157542ms)
+✔ lists of skills, connectors and tools become a label with their number (0.438167ms)
+✔ signatures and images stay, a foreign image does not (0.196083ms)
+✔ the archive holds every part, cleaned, with its SHA-256 next to it (246.615584ms)
+✔ links between sessions, agents, calls and results survive (186.872167ms)
+✔ the registry is built anew and an old one is never packed (188.342125ms)
+✔ commits are tied to the agent that made them, and a wrong model in a trailer is found (181.546167ms)
+✔ the guide names the URL when it is given and says so when it is not (257.122583ms)
+✔ the original logs stay byte for byte, with their time (194.920041ms)
+✔ a truncated last line is left out and reported (197.269334ms)
+✔ two packs of the same input are the same file (283.733416ms)
+✔ a pack for another commit is refused (226.953792ms)
+✔ changes in tracked files are refused, an untracked .claude is not (226.872375ms)
+✔ the second check finds what the cleaner was made to miss (15.449ms)
+✔ a pack with a blind cleaner fails and leaves no archive (178.352208ms)
+✔ CLI: non-zero code when the second check finds something, zero after the cleaning is complete (1285.581167ms)
+✔ a commit made through a script of the agent is found too, one that nobody ran is not invented (253.280875ms)
+✔ the role comes from the launch description (558.991083ms)
+✔ a copy of a log inside a tool result is cleaned like the log (0.351542ms)
+✔ programs of the owner in a process list are labelled, those of the project stay (0.379083ms)
+✔ names of installed plugins that the work did not use are labelled (0.093333ms)
+✔ replaced as a whole: home folder (1.383333ms)
+✔ replaced as a whole: home folder by its full path (0.300583ms)
+✔ replaced as a whole: home folder from a script (0.23625ms)
+✔ replaced as a whole: containers (0.372291ms)
+✔ replaced as a whole: images (0.227875ms)
+✔ replaced as a whole: volumes (0.212333ms)
+✔ replaced as a whole: programs (0.216916ms)
+✔ replaced as a whole: processes (0.202958ms)
+✔ replaced as a whole: settings (0.201125ms)
+✔ replaced as a whole: git settings (0.196542ms)
+✔ replaced as a whole: environment (0.188917ms)
+✔ replaced as a whole: raw logs (0.209833ms)
+✔ replaced as a whole: the archive (0.209458ms)
+✔ a listing is recognised by its content when the command does not tell (0.567792ms)
+✔ an ordinary result stays, and lines of this project stay in a mixed one (0.405709ms)
+✔ scripts that list, their output files and long saved results are covered (0.548708ms)
+✔ a command that searches the computer, or names something of it, is replaced (0.699916ms)
+✔ later quotations are replaced, the rest of the message stays (0.377917ms)
+✔ a cut piece of a skill description is found without the heading of the list (0.142958ms)
+✔ hook commands go, in an attachment and in a cut quotation (0.126917ms)
+✔ the second check finds a path in the home folder (0.777875ms)
+✔ the second check finds a path after a tilde (0.102083ms)
+✔ the second check finds a hook command (0.136958ms)
+✔ the second check finds a description of a skill (0.143958ms)
+✔ the second check finds a foreign session (0.080666ms)
+✔ the second check finds an unknown session next to its word (0.079958ms)
+✔ the second check finds a foreign agent (0.07475ms)
+✔ the second check finds a name in hex (0.199125ms)
+✔ the second check finds a name in percent-encoding (0.142084ms)
+✔ the second check finds an address in percent-encoding (0.11675ms)
+✔ the second check finds an organisation id in a sentence (0.118708ms)
+✔ the second check finds a password of letters only (0.0975ms)
+✔ the second check finds a spoken password of letters (0.079ms)
+✔ the second check finds a password of digits only (0.090875ms)
+✔ the second check finds a name with a digit attached (0.07175ms)
+✔ the second check finds one foreign program (0.127292ms)
+✔ the second check finds a foreign container (0.078417ms)
+✔ the second check reads a text under the name signature (0.22275ms)
+✔ the second check leaves this project alone (0.286125ms)
+✔ an empty list of private terms is refused (118.364917ms)
+✔ CLI: the pack stops when the computer cannot be asked, unless that is allowed (2556.287542ms)
+✔ the guide names the weekly limit and the child started by a skill (197.095125ms)
+✔ a folder into which the archive was unpacked counts as the archive (0.653792ms)
+✔ in a session that worked on the logs themselves only lines of this project stay (0.703167ms)
+✔ a lookup that found nothing is named, so that it is not taken for a clean result (0.071125ms)
+ℹ tests 102
+ℹ suites 0
+ℹ pass 102
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 7452.211042
+
+> exchange-service@0.1.0 test:e2e
+> npm run build -w apps/web && playwright test
+
+
+> @exchange/web@0.1.0 build
+> vite build
+
+vite v8.4.4 building client environment for production...
+transforming...
+✓ 127 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.47 kB │ gzip:  0.33 kB
+dist/assets/index-LBZxFOs4.css    8.31 kB │ gzip:  2.48 kB
+dist/assets/index-DdZzQctn.js   319.98 kB │ gzip: 99.96 kB
+
+✓ built in 416ms
+
+Running 103 tests using 1 worker
+
+  ✓    1 tests/e2e/initiator.spec.ts:33:3 › вход › неверный пароль: сообщение, логин на месте (262ms)
+  ✓    2 tests/e2e/initiator.spec.ts:42:3 › вход › после входа открывается запрошенный адрес, но не чужой сайт (368ms)
+  ✓    3 tests/e2e/initiator.spec.ts:52:3 › одно поручение, одно задание › двойное нажатие при задержке ответа: одно задание (2.1s)
+  ✓    4 tests/e2e/initiator.spec.ts:72:3 › одно поручение, одно задание › обновление страницы во время зависшей отправки: то же задание (536ms)
+  ✓    5 tests/e2e/initiator.spec.ts:98:3 › одно поручение, одно задание › 15 с без ответа: предупреждение, повтор с тем же ключом, одно задание (15.3s)
+  ✓    6 tests/e2e/initiator.spec.ts:123:3 › одно поручение, одно задание › связь оборвалась: черновик на месте, повтор создаёт одно задание (297ms)
+  ✓    7 tests/e2e/initiator.spec.ts:139:3 › одно поручение, одно задание › сессия закончилась при отправке: вход, черновик и ключ на месте (411ms)
+  ✓    8 tests/e2e/initiator.spec.ts:167:3 › одно поручение, одно задание › вошёл другой пользователь: чужого черновика нет ни на экране, ни в хранилище (403ms)
+  ✓    9 tests/e2e/initiator.spec.ts:188:3 › одно поручение, одно задание › тот же ключ, другой текст: ссылка на прежнее, новый ключ только по явному нажатию (481ms)
+  ✓   10 tests/e2e/initiator.spec.ts:219:3 › одно поручение, одно задание › тот же ключ, другой текст: «Начать заново» очищает черновик и берёт новый ключ (536ms)
+  ✓   11 tests/e2e/initiator.spec.ts:249:3 › одно поручение, одно задание › испорченный черновик в хранилище: пустая форма, отправка работает (381ms)
+  ✓   12 tests/e2e/initiator.spec.ts:278:3 › одно поручение, одно задание › похожее задание: предупреждение со ссылкой, по согласию второе (295ms)
+  ✓   13 tests/e2e/initiator.spec.ts:326:3 › в соседней вкладке вошёл другой пользователь › отправка формы: задания нет ни у кого, экран переключился (476ms)
+  ✓   14 tests/e2e/initiator.spec.ts:352:3 › в соседней вкладке вошёл другой пользователь › список: чужие строки не появляются под прежним именем (3.3s)
+  ✓   15 tests/e2e/initiator.spec.ts:383:3 › в соседней вкладке вошёл другой пользователь › выход с прежнего экрана не завершает чужую сессию (492ms)
+  ✓   16 tests/e2e/initiator.spec.ts:440:5 › ответ о сессии опоздал › 401 прежней сессии после входа, вошёл тот же: экран на месте, новый 401 действует (783ms)
+  ✓   17 tests/e2e/initiator.spec.ts:440:5 › ответ о сессии опоздал › 401 прежней сессии после входа, вошёл другой: экран на месте, новый 401 действует (798ms)
+  ✓   18 tests/e2e/initiator.spec.ts:468:3 › ответ о сессии опоздал › 401 на отправку формы из прежней сессии того же пользователя: экран на месте (791ms)
+  ✓   19 tests/e2e/initiator.spec.ts:487:3 › ответ о сессии опоздал › 200 после выхода: экраны прежнего пользователя не возвращаются (757ms)
+  ✓   20 tests/e2e/initiator.spec.ts:509:3 › ответ о сессии опоздал › две проверки ответили в обратном порядке: вошёл другой (1.2s)
+  ✓   21 tests/e2e/initiator.spec.ts:530:3 › ответ о сессии опоздал › две проверки ответили в обратном порядке: 401, потом прежние 200 и наоборот (2.0s)
+  ✓   22 tests/e2e/initiator.spec.ts:559:3 › ответ о сессии опоздал › ответ на выход опоздал, а в соседней вкладке уже вошёл другой: его экран на месте (727ms)
+  ✓   23 tests/e2e/initiator.spec.ts:578:3 › форма › ошибки сервера показаны у полей, ввод сохранён (271ms)
+  ✓   24 tests/e2e/initiator.spec.ts:592:3 › форма › длина считается в символах, а не в единицах UTF-16 (338ms)
+  ✓   25 tests/e2e/initiator.spec.ts:605:3 › форма › всё доступно с клавиатуры (227ms)
+  ✓   26 tests/e2e/initiator.spec.ts:628:3 › исход задания › отклонено, исправлено, выполнено (7.1s)
+  ✓   27 tests/e2e/initiator.spec.ts:666:3 › исход задания › исправление дошло без ответа, текст изменили: ссылка на созданное, второго не предлагаем (327ms)
+  ✓   28 tests/e2e/initiator.spec.ts:690:3 › исход задания › другой пользователь вошёл в соседней вкладке: черновик не уходит от его имени (462ms)
+  ✓   29 tests/e2e/initiator.spec.ts:707:3 › исход задания › зелёная отметка есть только у «Выполнено» (494ms)
+  ✓   30 tests/e2e/initiator.spec.ts:754:3 › исход задания › снятое с контроля: к оператору, без «Создать исправленное» (214ms)
+  ✓   31 tests/e2e/initiator.spec.ts:770:3 › исход задания › разметка в тексте задания выводится текстом (280ms)
+  ✓   32 tests/e2e/initiator.spec.ts:786:3 › исход задания › новый адрес никогда не показывает прежнее задание (269ms)
+  ✓   33 tests/e2e/initiator.spec.ts:818:3 › исход задания › чужое и несуществующее задание: не найдено (193ms)
+  ✓   34 tests/e2e/initiator.spec.ts:826:3 › список › пусто, поиск и отбор по состоянию (5.1s)
+  ✓   35 tests/e2e/initiator.spec.ts:850:3 › список › обновление не теряет страницы, прокрутку и фокус (3.8s)
+  ✓   36 tests/e2e/initiator.spec.ts:890:3 › список › сбой обновления: данные остаются, есть пометка, потом она уходит (12.5s)
+  ✓   37 tests/e2e/initiator.spec.ts:910:3 › список › первая загрузка не удалась: ошибка с повтором, а не пустой список (259ms)
+  ✓   38 tests/e2e/initiator.spec.ts:923:3 › список › скрытая вкладка не опрашивает сервер (14.6s)
+  ✓   39 tests/e2e/initiator.spec.ts:945:3 › список › сессия закончилась при обновлении: вход и назад в то же место (3.6s)
+  ✓   40 tests/e2e/initiator.spec.ts:961:3 › отчёт › местные даты, последний день целиком, только подтверждённые (281ms)
+  ✓   41 tests/e2e/initiator.spec.ts:1011:5 › отчёт в дни перевода часов › 2026-03-29: 23 ч, ни часом больше или меньше (207ms)
+  ✓   42 tests/e2e/initiator.spec.ts:1011:5 › отчёт в дни перевода часов › 2026-10-25: 25 ч, ни часом больше или меньше (197ms)
+  ✓   43 tests/e2e/operator.spec.ts:204:3 › от очереди до итога › потеря ответа: запрос состояния приносит результат (2.4s)
+  ✓   44 tests/e2e/operator.spec.ts:227:3 › от очереди до итога › долгая недоступность: повтор после восстановления (5.7s)
+  ✓   45 tests/e2e/operator.spec.ts:243:3 › от очереди до итога › неразборчивый ответ: причина словами, сам ответ только в технических данных (894ms)
+  ✓   46 tests/e2e/operator.spec.ts:266:3 › от очереди до итога › неразборчивое событие: сообщение прочитано, состояние запрошено, сообщение закрыто (1.1s)
+  ✓   47 tests/e2e/operator.spec.ts:304:3 › от очереди до итога › противоречие: стороны видны рядом, закрытие не меняет «Выполнено» (4.9s)
+  ✓   48 tests/e2e/operator.spec.ts:339:3 › от очереди до итога › потерянный результат: «просрочен» в очереди, запрос состояния закрывает (2.8s)
+  ✓   49 tests/e2e/operator.spec.ts:367:3 › снять с контроля и вернуть › без причины невозможно; поздний результат приходит и к снятой (4.7s)
+  ✓   50 tests/e2e/operator.spec.ts:407:3 › снять с контроля и вернуть › вернуть: причина обязательна, операция снова в очереди, отправки нет (1.3s)
+  ✓   51 tests/e2e/operator.spec.ts:430:3 › снять с контроля и вернуть › расхождение открылось при открытом окне: 409, операция в очереди, решение заново (5.0s)
+  ✓   52 tests/e2e/operator.spec.ts:479:3 › снять с контроля и вернуть › действие стало недоступным при той же версии: свежее состояние (2.7s)
+  ✓   53 tests/e2e/operator.spec.ts:515:3 › два оператора › второй видит, кто и когда изменил запись, и решает заново (4.5s)
+  ✓   54 tests/e2e/operator.spec.ts:556:3 › два оператора › сообщение уже закрыл другой: его имя и причина (3.6s)
+  ✓   55 tests/e2e/operator.spec.ts:580:3 › два оператора › в соседней вкладке вошёл другой оператор: действие не уходит от его имени (1.4s)
+  ✓   56 tests/e2e/operator.spec.ts:610:3 › ответа нет или он плохой › ответ на снятие потерян: «могло выполниться», карточка загружена, второго запроса нет (4.7s)
+  ✓   57 tests/e2e/operator.spec.ts:632:3 › ответа нет или он плохой › запрос не дошёл: причина на месте, повторяет только человек (2.3s)
+  ✓   58 tests/e2e/operator.spec.ts:655:3 › ответа нет или он плохой › сессия закончилась при отправке: после входа причина на месте, действия не было (2.4s)
+  ✓   59 tests/e2e/operator.spec.ts:677:3 › ответа нет или он плохой › после входа другого оператора чужой причины нет (1.3s)
+  ✓   60 tests/e2e/operator.spec.ts:691:3 › ответа нет или он плохой › запрос состояния: недоступна, не нашла, без изменений (4.6s)
+  ✓   61 tests/e2e/operator.spec.ts:733:3 › ответ пришёл, когда страницу уже оставили › старая карточка больше не запрашивается (7.8s)
+  ✓   62 tests/e2e/operator.spec.ts:743:5 › ответ пришёл, когда страницу уже оставили › вошёл другой оператор, потом отпущен answer: его окно и текст на месте (8.2s)
+  ✓   63 tests/e2e/operator.spec.ts:743:5 › ответ пришёл, когда страницу уже оставили › вошёл другой оператор, потом отпущен request: его окно и текст на месте (8.1s)
+  ✓   64 tests/e2e/operator.spec.ts:773:1 › пока запрос в пути, окно не закрыть; ответ закрывает его (1.6s)
+  ✓   65 tests/e2e/operator.spec.ts:790:1 › двойное нажатие «Запросить состояние»: один запрос (1.6s)
+  ✓   66 tests/e2e/operator.spec.ts:808:1 › сохранённая причина не появляется у другой операции (1.3s)
+  ✓   67 tests/e2e/operator.spec.ts:822:1 › расхождение уже закрыл другой: версия из окна, его имя и причина (8.0s)
+  ✓   68 tests/e2e/operator.spec.ts:855:1 › чужое содержание: в группу не берётся, в карточке повтор есть, выделен совет (3.1s)
+  ✓   69 tests/e2e/operator.spec.ts:898:1 › карточка: что именно сообщила внешняя система (1.1s)
+  ✓   70 tests/e2e/operator.spec.ts:909:1 › после всех сбоев на первом виде нет технических слов (9.0s)
+  ✓   71 tests/e2e/operator.spec.ts:1012:3 › групповой повтор › изменена другим: видно свежее состояние; снятая отметка не возвращается (1.3s)
+  ✓   72 tests/e2e/operator.spec.ts:1039:3 › групповой повтор › итог по каждой: принята, изменена другим, не дошла очередь; выбор остаётся (11.5s)
+  ✓   73 tests/e2e/operator.spec.ts:1109:3 › групповой повтор › не больше 100; обновление хранит строки, выбор, фокус и прокрутку (4.7s)
+  ✓   74 tests/e2e/operator.spec.ts:1149:3 › сверка › показатели; запуск, который никто не берёт, ждёт с подсказкой и потом идёт (3.4s)
+  ✓   75 tests/e2e/operator.spec.ts:1180:3 › сверка › операция, которой у нас нет: из очереди в список, закрыта с причиной (4.4s)
+  ✓   76 tests/e2e/operator.spec.ts:1213:3 › фоновый процесс остановлен › предупреждение в очереди и в сверке, пока он стоит; потом уходит, задание выполнено (6.7s)
+  ✓   77 tests/e2e/operator.spec.ts:1246:3 › фоновый процесс остановлен › внешняя система недоступна, попытки идут: предупреждения нет (7.3s)
+  ✓   78 tests/e2e/operator.spec.ts:1269:1 › все операции: поиск и отборы, строка ведёт в карточку (3.7s)
+  ✓   79 tests/e2e/operator.spec.ts:1290:1 › кнопки только те, что разрешил сервер; зелёная отметка только у «Выполнено» (3.3s)
+  ✓   80 tests/e2e/operator.spec.ts:1358:5 › чужие адреса › initiator: «нет доступа», данные не запрошены, есть путь назад (294ms)
+  ✓   81 tests/e2e/operator.spec.ts:1358:5 › чужие адреса › operator: «нет доступа», данные не запрошены, есть путь назад (301ms)
+  ✓   82 tests/e2e/operator.spec.ts:1390:1 › окно: фокус внутрь и обратно, Esc закрывает, ничего не отправлено (4.6s)
+  ✓   83 tests/e2e/operator.spec.ts:1417:1 › разметка во всех внешних текстах выводится текстом; на 375 px ничего не вылезает (1.3s)
+  ✓   84 tests/e2e/panel.spec.ts:39:1 › режим: включить на три раза, увидеть остаток и число исполнений задания (2.7s)
+  ✓   85 tests/e2e/panel.spec.ts:66:1 › режим для одной темы: ограничение видно (4.2s)
+  ✓   86 tests/e2e/panel.spec.ts:76:1 › тема не теряется, когда режим выключают и включают, и об этом сказано (2.6s)
+  ✓   87 tests/e2e/panel.spec.ts:99:1 › включить и сразу выключить, пока команда выполняется: выключен (2.6s)
+  ✓   88 tests/e2e/panel.spec.ts:116:1 › нажатия во время команды не пропадают, «Выключить все сбои» действует всегда (5.1s)
+  ✓   89 tests/e2e/panel.spec.ts:138:1 › два исполнения одного задания отмечены словом (4.3s)
+  ✓   90 tests/e2e/panel.spec.ts:154:1 › сценарий «Потеря ответа с повтором»: две отправки, одно исполнение, «Выполнено» (2.5s)
+  ✓   91 tests/e2e/panel.spec.ts:174:1 › обновление не трогает то, что печатают, и видит чужие изменения (8.4s)
+  ✓   92 tests/e2e/panel.spec.ts:197:1 › плохое число не уходит на сервер (441ms)
+  ✓   93 tests/e2e/panel.spec.ts:207:1 › разметка в теме выводится текстом; на 375 px ничего не вылезает (2.4s)
+  ✓   94 tests/e2e/panel.spec.ts:224:1 › эмулятор пропал и вернулся: сказано словами, данные на месте (6.3s)
+  ✓   95 tests/e2e/web-app.spec.ts:15:5 › раздача веб-приложения › /api: 404 в JSON, а не страница (14ms)
+  ✓   96 tests/e2e/web-app.spec.ts:15:5 › раздача веб-приложения › /api/unknown: 404 в JSON, а не страница (2ms)
+  ✓   97 tests/e2e/web-app.spec.ts:15:5 › раздача веб-приложения › /API/unknown: 404 в JSON, а не страница (2ms)
+  ✓   98 tests/e2e/web-app.spec.ts:15:5 › раздача веб-приложения › /api/tasks/x/y: 404 в JSON, а не страница (2ms)
+  ✓   99 tests/e2e/web-app.spec.ts:15:5 › раздача веб-приложения › /health/unknown: 404 в JSON, а не страница (2ms)
+  ✓  100 tests/e2e/web-app.spec.ts:15:5 › раздача веб-приложения › /Health: 404 в JSON, а не страница (1ms)
+  ✓  101 tests/e2e/web-app.spec.ts:15:5 › раздача веб-приложения › /%61pi/x: 404 в JSON, а не страница (4ms)
+  ✓  102 tests/e2e/web-app.spec.ts:22:3 › раздача веб-приложения › адреса экранов отдают страницу, отсутствующий файл и чужой метод нет (8ms)
+  ✓  103 tests/e2e/web-app.spec.ts:36:3 › раздача веб-приложения › CSP разрешает только свой адрес, страница обходится без внешних (225ms)
+
+  103 passed (4.8m)
