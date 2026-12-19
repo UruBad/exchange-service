@@ -1243,14 +1243,26 @@ test.describe('фоновый процесс остановлен', () => {
     await expect(page.getByText('Проблем нет. Здесь появится')).toBeVisible();
   });
 
-  test('внешняя система недоступна: предупреждения нет', async ({ page, olga, world }) => {
-    await world.turnOn('unavailable');
-    const { id } = await world.create('Система лежит');
-    await signIn(page, olga, '/operator');
-    await world.needsHelp(id);
-    await expect(rowOf(page, 'Система лежит')).toBeVisible();
-    await twoRefreshes(page);
-    await expect(warning(page)).toHaveCount(0);
+  test('внешняя система недоступна, попытки идут: предупреждения нет', async ({
+    page,
+    olga,
+    world,
+    stack,
+  }) => {
+    await stopWorker();
+    await startWorker(stack, { MAX_ATTEMPTS: '1000', RETRY_MAX_MS: '500' });
+    try {
+      await world.turnOn('unavailable');
+      const { id } = await world.create('Система лежит');
+      await signIn(page, olga, '/operator');
+      await twoRefreshes(page); // much longer than WORKER_STALLED_MS
+      expect((await world.stored(id)).delivery).toBe('retry_wait');
+      await expect(warning(page)).toHaveCount(0);
+      await expect(page.getByText('Проблем нет. Здесь появится')).toBeVisible();
+    } finally {
+      await stopWorker();
+      await startWorker(stack);
+    }
   });
 });
 

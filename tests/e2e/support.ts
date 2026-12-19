@@ -28,8 +28,8 @@ const WORKER_ENV = {
 };
 let worker: Proc | undefined;
 export const stopWorker = (signal: NodeJS.Signals = 'SIGTERM') => worker?.kill(signal);
-export async function startWorker(stack: Stack) {
-  worker = await stack.spawnWorker(WORKER_ENV);
+export async function startWorker(stack: Stack, env: Record<string, string> = {}) {
+  worker = await stack.spawnWorker({ ...WORKER_ENV, ...env });
 }
 
 /** The full stack with its loops on; every test gets an author of its own. */
