@@ -1,0 +1,238 @@
+{
+  "name": "final-clean",
+  "failures": false,
+  "seconds": 602.51,
+  "requests": 11985,
+  "requests_per_second": 19.98,
+  "mix": {
+    "list": "60.28%",
+    "card": "24.49%",
+    "create": "10%",
+    "command": "5.24%"
+  },
+  "read": {
+    "count": 10159,
+    "median": 1.81,
+    "p95": 4.01,
+    "p99": 6.78,
+    "max": 19.61
+  },
+  "write": {
+    "count": 1826,
+    "median": 3.35,
+    "p95": 10.1,
+    "p99": 13.53,
+    "max": 46.72
+  },
+  "error_rate": 0,
+  "errors": 0,
+  "http_failed_rate": 0,
+  "expected_409": {
+    "STALE": 34,
+    "NOT_ALLOWED": 0,
+    "SIMILAR_EXISTS": 54,
+    "ALREADY_RUNNING": 0
+  },
+  "batch_items_refused": 44,
+  "expected_502": 0,
+  "tasks_created": 1040,
+  "login": {
+    "count": 20,
+    "median": 26.46,
+    "p95": 30.52,
+    "p99": 32.49,
+    "max": 32.99
+  },
+  "thresholds_failed": [],
+  "kinds": {
+    "tasks_first": {
+      "count": 3031,
+      "median": 1.82,
+      "p95": 2.73,
+      "p99": 5.5,
+      "max": 12.09
+    },
+    "tasks_next": {
+      "count": 1525,
+      "median": 1.9,
+      "p95": 3.1,
+      "p99": 5.92,
+      "max": 19.61
+    },
+    "tasks_search": {
+      "count": 1070,
+      "median": 1.93,
+      "p95": 2.92,
+      "p99": 4.9,
+      "max": 9.79
+    },
+    "tasks_state": {
+      "count": 700,
+      "median": 2.05,
+      "p95": 3.47,
+      "p99": 6.76,
+      "max": 14.77
+    },
+    "report": {
+      "count": 686,
+      "median": 3.38,
+      "p95": 4.98,
+      "p99": 9.77,
+      "max": 14.5
+    },
+    "queue_first": {
+      "count": 89,
+      "median": 4.87,
+      "p95": 8.34,
+      "p99": 12.46,
+      "max": 12.53
+    },
+    "queue_next": {
+      "count": 24,
+      "median": 4.67,
+      "p95": 6.54,
+      "p99": 12.35,
+      "max": 14.09
+    },
+    "queue_kind": {
+      "count": 15,
+      "median": 3.79,
+      "p95": 8.43,
+      "p99": 8.52,
+      "max": 8.54
+    },
+    "operations": {
+      "count": 28,
+      "median": 2.2,
+      "p95": 3.45,
+      "p99": 3.84,
+      "max": 3.92
+    },
+    "operations_next": {
+      "count": 18,
+      "median": 2.35,
+      "p95": 3.7,
+      "p99": 4.44,
+      "max": 4.63
+    },
+    "operations_search": {
+      "count": 18,
+      "median": 2.65,
+      "p95": 6.93,
+      "p99": 7.35,
+      "max": 7.45
+    },
+    "discrepancies": {
+      "count": 12,
+      "median": 1.85,
+      "p95": 2.94,
+      "p99": 3.47,
+      "max": 3.6
+    },
+    "runs": {
+      "count": 5,
+      "median": 1.3,
+      "p95": 5.09,
+      "p99": 5.81,
+      "max": 5.99
+    },
+    "metrics": {
+      "count": 3,
+      "median": 3.29,
+      "p95": 4.09,
+      "p99": 4.16,
+      "max": 4.18
+    },
+    "task_card": {
+      "count": 2592,
+      "median": 1.12,
+      "p95": 1.73,
+      "p99": 3.27,
+      "max": 9.08
+    },
+    "operation_card": {
+      "count": 329,
+      "median": 4,
+      "p95": 6.05,
+      "p99": 11.58,
+      "max": 17.9
+    },
+    "message_card": {
+      "count": 14,
+      "median": 1.73,
+      "p95": 2.09,
+      "p99": 2.24,
+      "max": 2.28
+    },
+    "create": {
+      "count": 1040,
+      "median": 3.15,
+      "p95": 4.91,
+      "p99": 8.69,
+      "max": 21.77
+    },
+    "create_repeat": {
+      "count": 104,
+      "median": 3.58,
+      "p95": 6.02,
+      "p99": 7.34,
+      "max": 7.95
+    },
+    "create_similar": {
+      "count": 54,
+      "median": 1.93,
+      "p95": 2.81,
+      "p99": 3.2,
+      "max": 3.42
+    },
+    "retry": {
+      "count": 113,
+      "median": 5.32,
+      "p95": 7.49,
+      "p99": 8.76,
+      "max": 11.44
+    },
+    "retry_batch": {
+      "count": 48,
+      "median": 5.57,
+      "p95": 9.23,
+      "p99": 14.94,
+      "max": 15.57
+    },
+    "query_state": {
+      "count": 109,
+      "median": 10.58,
+      "p95": 15.2,
+      "p99": 26.22,
+      "max": 31.14
+    },
+    "release": {
+      "count": 119,
+      "median": 5.06,
+      "p95": 7.9,
+      "p99": 10.27,
+      "max": 46.72
+    },
+    "return": {
+      "count": 90,
+      "median": 5.15,
+      "p95": 11.5,
+      "p99": 15.23,
+      "max": 15.72
+    },
+    "close": {
+      "count": 137,
+      "median": 2.87,
+      "p95": 4.46,
+      "p99": 7.55,
+      "max": 9.93
+    },
+    "reconcile": {
+      "count": 12,
+      "median": 1.8,
+      "p95": 2.6,
+      "p99": 3.01,
+      "max": 3.11
+    }
+  }
+}
