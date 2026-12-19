@@ -5,6 +5,7 @@
     "apps/*/src",
     "tests",
     "scripts/*.ts",
+    "load/*.ts",
     "vitest.config.ts",
     "playwright.config.ts",
     "apps/web/vite.config.ts"

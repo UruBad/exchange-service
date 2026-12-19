@@ -1,0 +1,25 @@
+# The stand for load/report.md: the same services and settings as ../compose.yaml, but a project
+# with volumes and an image of its own, so it never touches the demonstration.
+#   docker compose -p exchange-load -f compose.yaml -f load/compose.yaml up --build --wait
+# Two deviations: pg_stat_statements, which tells where the time goes, and the cluster name, by
+# which seed.ts and check.ts know this stand from any other database.
+name: exchange-load
+
+x-image: &image
+  image: exchange-service:load
+
+services:
+  app-db:
+    command:
+      - postgres
+      - -c
+      - cluster_name=exchange-load
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+  emulator-db:
+    command: [postgres, -c, cluster_name=exchange-load]
+  migrate-app: *image
+  migrate-emulator: *image
+  api: *image
+  worker: *image
+  emulator: *image
