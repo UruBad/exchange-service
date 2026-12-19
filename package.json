@@ -17,7 +17,9 @@
     "test": "vitest run",
     "test:chaos": "CHAOS_SECONDS=60 vitest run --reporter=default tests/chaos.test.ts",
     "test:e2e": "npm run build -w apps/web && playwright test",
-    "test:scripts": "node --test scripts/agent-sessions/collect.test.mjs",
+    "test:scripts": "node --test scripts/agent-sessions/collect.test.mjs scripts/agent-sessions/pack.test.mjs",
+    "sessions:registry": "node scripts/agent-sessions/collect.mjs",
+    "sessions:pack": "node scripts/agent-sessions/pack.mjs",
     "check": "npm run lint && npm run typecheck && npm run test && npm run test:scripts && npm run test:e2e",
     "demo:seed": "node scripts/demo-seed.ts",
     "build": "npm run build -w apps/api -w apps/emulator -w apps/web"

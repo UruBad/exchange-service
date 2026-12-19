@@ -26,13 +26,38 @@ export function localIso(utc) {
 function readLog(file) {
   const log = {
     file, unparsed: 0, first: null, last: null, title: null, turnMs: null, apiErrors: 0,
+    active: 0, interruptions: [],
     versions: new Set(), models: new Set(), usage: new Map(), tools: new Map(), results: new Map(), notified: new Map(),
   };
+  let seen = null; let idle = false; let asked = null;
   for (const line of readFileSync(file, 'utf8').split('\n')) {
     if (!line.trim()) continue;
     let row;
     try { row = JSON.parse(line); } catch { log.unparsed += 1; continue; }
-    if (row.timestamp) {
+    // A subagent log repeats queued commands of its parent with their old time.
+    const copied = row.isSidechain === true && row.attachment?.type === 'queued_command';
+    if (row.timestamp && !copied) {
+      const t = Date.parse(row.timestamp);
+      if (seen !== null && t > seen && !idle && asked === null) log.active += t - seen;
+      // After a compaction old rows are written again; they say nothing about the present state.
+      const current = seen === null || t >= seen - 60000;
+      seen = Math.max(seen ?? t, t);
+      const prompt = row.type === 'user' && !blocks(row).some((b) => b.type === 'tool_result');
+      const answer = row.type === 'assistant' && !row.isApiErrorMessage;
+      // A prompt counts from its time on, but only if an answer follows: a blocked session is not at work.
+      if (current && prompt) asked = t;
+      if (current && answer) {
+        const open = log.interruptions.at(-1);
+        if (open && !open.resumed_at_utc) open.resumed_at_utc = new Date(asked ?? t).toISOString();
+      }
+      if (current && row.type === 'assistant') {
+        if (asked !== null) log.active += seen - asked;
+        asked = null;
+        idle = !answer || row.message?.stop_reason === 'end_turn' || blocks(row).some((b) => b.name === 'SubagentHandback');
+        if (!answer) {
+          log.interruptions.push({ at_utc: row.timestamp, error: row.error ?? null, http_status: row.apiErrorStatus ?? null, resumed_at_utc: null });
+        }
+      }
       if (!log.first || row.timestamp < log.first) log.first = row.timestamp;
       if (!log.last || row.timestamp > log.last) log.last = row.timestamp;
     }
@@ -40,7 +65,7 @@ function readLog(file) {
     if (row.type === 'ai-title' && row.aiTitle) log.title = row.aiTitle;
     if (row.type === 'queue-operation' && typeof row.content === 'string') {
       const m = /^<task-notification>\s*<task-id>([^<]+)<\/task-id>[\s\S]*?<status>([^<]+)<\/status>/.exec(row.content);
-      if (m) log.notified.set(m[1], m[2]);
+      if (m) log.notified.set(m[1], { status: m[2], at: row.timestamp });
     }
     if (row.type === 'system' && row.subtype === 'turn_duration') log.turnMs = (log.turnMs ?? 0) + (row.durationMs ?? 0);
     if (row.type === 'assistant') {
@@ -92,6 +117,8 @@ function describe(log, base) {
     ended_at_local: orNull('ended_at_local', log.last && localIso(log.last), noTime),
     wall_clock_ms: orNull('wall_clock_ms', log.first && Date.parse(log.last) - Date.parse(log.first), noTime),
     turn_duration_ms: orNull('turn_duration_ms', log.turnMs, 'no turn_duration events in the log'),
+    active_ms: orNull('active_ms', log.first && log.active, noTime),
+    interruptions: log.interruptions,
     api_calls: log.usage.size,
     tokens: orNull('tokens', log.usage.size ? sumUsage(log.usage.values()) : null, 'no usage records in the log'),
     tool_calls: { total: log.tools.size, failed, by_name: byName },
@@ -143,7 +170,8 @@ export function collectRegistry({ logDirs, commits = null } = {}) {
     }
   }
   // A background agent reports its end in a notification, after the 'async_launched' result.
-  for (const e of entries) for (const [id, status] of e.log.notified) statusByAgent.set(id, status);
+  const notifiedAt = new Map();
+  for (const e of entries) for (const [id, { status, at }] of e.log.notified) { statusByAgent.set(id, status); notifiedAt.set(id, at); }
   const linked = new Set();
   const sessions = entries.map((e) => {
     const base = { id: e.id, kind: e.kind, parent_id: null, root_session_id: e.root, log_file: relative(e.dir, e.file) };
@@ -161,7 +189,11 @@ export function collectRegistry({ logDirs, commits = null } = {}) {
       const status = statusByAgent.get(e.id);
       base.outcome = status && status !== 'async_launched' ? status : null;
     }
+    const resumed = e.log.interruptions.at(-1)?.resumed_at_utc;
+    const restarted = base.outcome && resumed && notifiedAt.get(e.id) < resumed;
+    if (restarted) base.outcome = null;
     const s = describe(e.log, base);
+    if (restarted) s.unavailable.outcome = 'the agent was resumed after an interruption and has no later final status';
     if (parentReason) s.unavailable.parent_link = parentReason;
     return s;
   });
@@ -190,18 +222,19 @@ export function collectRegistry({ logDirs, commits = null } = {}) {
       last_event_utc: times.at(-1) ?? null,
       calendar_ms: times.length ? Date.parse(times.at(-1)) - Date.parse(times[0]) : null,
       sum_of_session_wall_clock_ms: sessions.reduce((n, s) => n + (s.wall_clock_ms ?? 0), 0),
+      sum_of_session_active_ms: sessions.reduce((n, s) => n + (s.active_ms ?? 0), 0),
     },
   };
 }
 
-function defaultLogDirs(repo) {
+export function defaultLogDirs(repo) {
   const projects = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'projects');
   const slug = repo.replace(/[^a-zA-Z0-9]/g, '-');
   if (!existsSync(projects)) return [];
   return subdirs(projects).filter((d) => d === slug || d.startsWith(`${slug}--claude-worktrees-`)).map((d) => join(projects, d));
 }
 
-function readCommits(repo) {
+export function readCommits(repo) {
   try {
     const out = execFileSync('git', ['-C', repo, 'log', '--all', '--format=%H%x1f%s%x1f%(trailers:key=Session-Id,valueonly,separator=%x2C)%x1e'],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
@@ -210,6 +243,22 @@ function readCommits(repo) {
       return { hash, subject, session_ids: ids.split(',').map((i) => i.trim()).filter(Boolean) };
     });
   } catch { return null; } // a repository without commits
+}
+
+export function buildRegistry({ logDirs, repo }) {
+  return {
+    schema_version: 1,
+    time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    notes: [
+      'ended_at is the last event in the log; the log has no explicit end-of-session record.',
+      'totals count each API message once, so copied history is not added twice.',
+      'calendar_ms is elapsed time; sum_of_session_wall_clock_ms adds parallel sessions up.',
+      'active_ms leaves out the time between the end of an answer, or an API error, and the next prompt or answer.',
+      'interruptions lists API errors that stopped the session and when it went on.',
+      'null means unavailable; the reason is in the `unavailable` map of the entry.',
+    ],
+    ...collectRegistry({ logDirs, commits: readCommits(repo) }),
+  };
 }
 
 function main(argv) {
@@ -228,18 +277,7 @@ function main(argv) {
   for (const dir of logDirs) {
     if (`${realpathSync(parent)}${sep}`.startsWith(`${realpathSync(dir)}${sep}`)) throw new Error('refusing to write inside the log directory');
   }
-  const registry = {
-    schema_version: 1,
-    generated_at: localIso(new Date()),
-    time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    notes: [
-      'ended_at is the last event in the log; the log has no explicit end-of-session record.',
-      'totals count each API message once, so copied history is not added twice.',
-      'calendar_ms is elapsed time; sum_of_session_wall_clock_ms adds parallel sessions up.',
-      'null means unavailable; the reason is in the `unavailable` map of the entry.',
-    ],
-    ...collectRegistry({ logDirs, commits: readCommits(repo) }),
-  };
+  const registry = { generated_at: localIso(new Date()), ...buildRegistry({ logDirs, repo }) };
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, `${JSON.stringify(registry, null, 2)}\n`);
   console.log(`${registry.sessions.length} entries -> ${out}`);

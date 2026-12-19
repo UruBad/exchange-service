@@ -157,3 +157,54 @@ test('the outcome of a background subagent comes from its task notification', ()
   ]));
   assert.equal(byId(collectRegistry({ logDirs: [logs] }), 'aaa').outcome, 'failed');
 });
+
+test('rows copied from the parent do not move the start of a subagent', () => {
+  const logs = fixture();
+  writeFileSync(join(logs, S1, 'subagents', 'agent-aaa.jsonl'), jsonl([
+    { type: 'attachment', timestamp: '2026-12-18T08:00:00.000Z', isSidechain: true, attachment: { type: 'queued_command' } },
+    { type: 'user', timestamp: at(4), isSidechain: true, agentId: 'aaa', message: { content: 'x' } },
+    assistant(5, 'm2', { type: 'text', text: 'y' }, { output_tokens: 2 }),
+  ]));
+  const s = byId(collectRegistry({ logDirs: [logs] }), 'aaa');
+  assert.equal(s.started_at_utc, at(4));
+  assert.equal(s.wall_clock_ms, 1000);
+});
+
+const stopped = (sec) => ({
+  type: 'assistant', timestamp: at(sec), isApiErrorMessage: true, error: 'rate_limit', apiErrorStatus: 429,
+  message: { model: '<synthetic>', content: [{ type: 'text', text: 'limit' }] },
+});
+const note = (sec, status) => ({
+  type: 'queue-operation', operation: 'enqueue', timestamp: at(sec), sessionId: S1,
+  content: `<task-notification>\n<task-id>aaa</task-id>\n<status>${status}</status>\n</task-notification>`,
+});
+
+test('an interruption is listed, and the idle time after it is not active time', () => {
+  const logs = fixture();
+  writeFileSync(join(logs, S1, 'subagents', 'agent-aaa.jsonl'), jsonl([
+    { type: 'user', timestamp: at(10), agentId: 'aaa', message: { content: 'x' } },
+    stopped(12),
+    // This prompt got no answer, the session was still blocked.
+    { type: 'user', timestamp: at(20), agentId: 'aaa', message: { content: 'still there?' } },
+    { type: 'user', timestamp: at(50), agentId: 'aaa', message: { content: 'continue' } },
+    assistant(53, 'm2', { type: 'text', text: 'y' }, { output_tokens: 2 }),
+  ]));
+  writeFileSync(join(logs, `${S1}.jsonl`), jsonl([note(13, 'failed')]));
+  const s = byId(collectRegistry({ logDirs: [logs] }), 'aaa');
+  assert.deepEqual(s.interruptions, [{ at_utc: at(12), error: 'rate_limit', http_status: 429, resumed_at_utc: at(50) }]);
+  assert.equal(s.wall_clock_ms, 43000);
+  assert.equal(s.active_ms, 5000);
+  // "failed" was true before the restart only.
+  assert.equal(s.outcome, null);
+  assert.match(s.unavailable.outcome, /resumed/);
+});
+
+test('the time between the end of an answer and the next prompt is idle', () => {
+  const logs = fixture();
+  const end = (sec, id) => { const r = assistant(sec, id, { type: 'text', text: 'y' }, {}); r.message.stop_reason = 'end_turn'; return r; };
+  writeFileSync(join(logs, S1, 'subagents', 'agent-aaa.jsonl'), jsonl([
+    { type: 'user', timestamp: at(1), message: { content: 'x' } }, end(4, 'm2'),
+    { type: 'user', timestamp: at(30), message: { content: 'more' } }, end(32, 'm3'),
+  ]));
+  assert.equal(byId(collectRegistry({ logDirs: [logs] }), 'aaa').active_ms, 5000);
+});
