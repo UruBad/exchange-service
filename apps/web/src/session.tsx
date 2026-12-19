@@ -7,7 +7,15 @@ import {
   useMemo,
   useState,
 } from 'react';
-import { ApiError, request, setSessionHandlers, type User } from './api.js';
+import {
+  ApiError,
+  isOutdated,
+  nextRequest,
+  outdate,
+  request,
+  setSessionHandlers,
+  type User,
+} from './api.js';
 import { dropForeignDrafts } from './useDraft.js';
 
 type State =
@@ -60,8 +68,6 @@ export function useApi() {
 const isLate = (state: State, userId: string | undefined) =>
   userId !== undefined && state.phase === 'user' && state.user.id !== userId;
 
-const whoAmI = async () => (await request<User>('GET', '/api/me')).data;
-
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State>({ phase: 'loading' });
 
@@ -77,15 +83,28 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
+  /** Who is signed in now. Changes nothing if a later answer has already told that. */
+  const check = useCallback(
+    async (from: 'form' | 'cookie', asked = nextRequest()) => {
+      const { data } = await request<User>('GET', '/api/me', { asked });
+      if (isOutdated(asked)) return;
+      outdate(asked);
+      adopt(data, from);
+    },
+    [adopt],
+  );
+
   const reload = useCallback(async () => {
+    const asked = nextRequest();
     try {
-      adopt(await whoAmI(), 'cookie');
+      await check('cookie', asked);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return; // handled below
+      if (isOutdated(asked)) return;
       // a failed check does not take away a screen that is already open
       setState((s) => (s.phase === 'loading' ? { phase: 'unavailable' } : s));
     }
-  }, [adopt]);
+  }, [check]);
 
   useEffect(() => {
     setSessionHandlers({
@@ -116,7 +135,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const signIn = async (login: string, password: string) => {
     await request('POST', '/api/auth/login', { body: { login, password }, anonymous: true });
-    adopt(await whoAmI(), 'form');
+    outdate(); // asked with the previous cookie or without one
+    await check('form');
   };
   const signOut = async () => {
     const userId = state.phase === 'user' ? state.user.id : '';
@@ -126,7 +146,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (err instanceof ApiError && err.code === 'SESSION_CHANGED') return; // not ours to end
       if (!(err instanceof ApiError) || err.status !== 401) throw err; // 401: already signed out
     }
-    setState({ phase: 'guest', why: 'signed_out' });
+    outdate(); // the checks on the way were asked before the session ended
+    // the answer may be late too: by now another person may have signed in from another tab
+    setState((s) => (isLate(s, userId) ? s : { phase: 'guest', why: 'signed_out' }));
   };
 
   return <Context value={{ state, reload, signIn, signOut }}>{children}</Context>;

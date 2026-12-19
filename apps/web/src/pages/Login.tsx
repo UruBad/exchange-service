@@ -24,6 +24,7 @@ export function Login({ expired }: { expired: boolean }) {
           ? 'Неверный логин или пароль'
           : 'Не удалось войти: сервис не отвечает. Попробуйте ещё раз.',
       );
+    } finally {
       setPending(false);
     }
   };

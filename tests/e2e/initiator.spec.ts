@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
 import { STATUS_CODES } from '../../apps/api/src/tasks/initiator-status.js';
+import type { Stack } from '../support/stack.js';
 import {
   expect,
   expectForm,
@@ -393,6 +394,183 @@ test.describe('в соседней вкладке вошёл другой пол
     await expect(page.getByRole('banner')).toContainText(NAME);
     await other.reload();
     await expect(other.getByRole('banner')).toContainText(NAME);
+  });
+});
+
+test.describe('ответ о сессии опоздал', () => {
+  const NAME = 'Павел Другой';
+  type Held = { status: number; release: () => Promise<void> };
+
+  /** Lets requests to `path` reach the server and keeps the answers until they are released. */
+  async function holdAnswers(page: Page, path: string) {
+    const method = path === '/api/me' ? 'GET' : 'POST';
+    const held: Held[] = [];
+    let holding = true;
+    await page.route(`**${path}`, async (route) => {
+      if (!holding || route.request().method() !== method) return route.fallback();
+      const response = await route.fetch();
+      held.push({
+        status: response.status(),
+        release: async () => {
+          await route.fulfill({ response });
+          await page.waitForTimeout(300); // what the page makes of it
+        },
+      });
+    });
+    return {
+      /** The n-th held answer, as the server has given it. */
+      async nth(n: number, status: number): Promise<Held> {
+        await expect.poll(() => held.length).toBe(n);
+        const answer = held[n - 1] as Held;
+        expect(answer.status).toBe(status);
+        return answer;
+      },
+      pass: () => {
+        holding = false;
+      },
+    };
+  }
+  /** What the browser does when a person comes back to the tab. */
+  const comeBack = (page: Page) => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const endSessions = (stack: Stack, user: User) =>
+    stack.appOwnerDb.query('DELETE FROM sessions WHERE user_id = $1', [user.id]);
+  const signedIn = (page: Page) => page.getByRole('button', { name: 'Выйти' });
+
+  for (const who of ['тот же', 'другой']) {
+    test(`401 прежней сессии после входа, вошёл ${who}: экран на месте, новый 401 действует`, async ({
+      page,
+      stack,
+      author,
+      newUser,
+    }) => {
+      await signIn(page, author, '/tasks/new');
+      await endSessions(stack, author);
+      const checks = await holdAnswers(page, '/api/me');
+      await comeBack(page);
+      const late = await checks.nth(1, 401);
+      checks.pass();
+      await page.getByRole('link', { name: 'Мои задания' }).click();
+      await expect(page.getByText('Сессия закончилась')).toBeVisible();
+      const next = who === 'другой' ? await newUser('initiator', NAME) : author;
+      await submitLogin(page, next);
+      await expect(signedIn(page)).toBeVisible();
+      await late.release();
+      await expect(signedIn(page)).toBeVisible();
+      await expect(page).toHaveURL(/\/tasks$/);
+
+      await page.getByRole('link', { name: 'Новое задание' }).click(); // asks for nothing itself
+      await endSessions(stack, next);
+      await comeBack(page);
+      await expect(page.getByText('Сессия закончилась')).toBeVisible();
+    });
+  }
+
+  test('401 на отправку формы из прежней сессии того же пользователя: экран на месте', async ({
+    page,
+    stack,
+    author,
+  }) => {
+    await signIn(page, author, '/tasks/new');
+    await fillForm(page);
+    await endSessions(stack, author);
+    const posts = await holdAnswers(page, '/api/tasks');
+    await submitButton(page).click();
+    const late = await posts.nth(1, 401);
+    await page.getByRole('link', { name: 'Мои задания' }).click();
+    await expect(page.getByText('Сессия закончилась')).toBeVisible();
+    await submitLogin(page, author);
+    await expect(signedIn(page)).toBeVisible();
+    await late.release();
+    await expect(signedIn(page)).toBeVisible();
+  });
+
+  test('200 после выхода: экраны прежнего пользователя не возвращаются', async ({
+    page,
+    author,
+  }) => {
+    await signIn(page, author);
+    const checks = await holdAnswers(page, '/api/me');
+    await comeBack(page);
+    const late = await checks.nth(1, 200);
+    checks.pass();
+    await signedIn(page).click();
+    await expect(page.getByRole('heading', { name: 'Вход' })).toBeVisible();
+    // the screens would ask for their data and go again with a 401, too fast to be seen here
+    const asked: string[] = [];
+    page.on('request', (r) => asked.push(r.url()));
+    await late.release();
+    expect(asked).toEqual([]);
+    await expect(page.getByRole('heading', { name: 'Вход' })).toBeVisible();
+    await expect(page.getByText('Сессия закончилась')).toHaveCount(0);
+    await submitLogin(page, author);
+    await expect(signedIn(page)).toBeVisible();
+  });
+
+  test('две проверки ответили в обратном порядке: вошёл другой', async ({
+    page,
+    context,
+    author,
+    newUser,
+  }) => {
+    await signIn(page, author, '/tasks/new');
+    const checks = await holdAnswers(page, '/api/me');
+    await comeBack(page);
+    const first = await checks.nth(1, 200);
+    await context.clearCookies();
+    const other = await context.newPage();
+    await signIn(other, await newUser('initiator', NAME));
+    await comeBack(page);
+    const second = await checks.nth(2, 200);
+    await second.release();
+    await expect(page.getByRole('banner')).toContainText(NAME);
+    await first.release();
+    await expect(page.getByRole('banner')).toContainText(NAME);
+  });
+
+  test('две проверки ответили в обратном порядке: 401, потом прежние 200 и наоборот', async ({
+    page,
+    context,
+    stack,
+    author,
+  }) => {
+    await signIn(page, author, '/tasks/new');
+    const checks = await holdAnswers(page, '/api/me');
+    await comeBack(page);
+    const good = await checks.nth(1, 200);
+    await endSessions(stack, author);
+    await comeBack(page);
+    const bad = await checks.nth(2, 401);
+    await bad.release();
+    await expect(page.getByText('Сессия закончилась')).toBeVisible();
+    await good.release();
+    await expect(page.getByText('Сессия закончилась')).toBeVisible();
+
+    await comeBack(page);
+    const before = await checks.nth(3, 401);
+    await signIn(await context.newPage(), author); // the same person, from another tab
+    await comeBack(page);
+    const after = await checks.nth(4, 200);
+    await after.release();
+    await expect(signedIn(page)).toBeVisible();
+    await before.release();
+    await expect(signedIn(page)).toBeVisible();
+  });
+
+  test('ответ на выход опоздал, а в соседней вкладке уже вошёл другой: его экран на месте', async ({
+    page,
+    context,
+    author,
+    newUser,
+  }) => {
+    await signIn(page, author, '/tasks/new');
+    const leaving = await holdAnswers(page, '/api/auth/logout');
+    await signedIn(page).click();
+    const late = await leaving.nth(1, 204);
+    await signIn(await context.newPage(), await newUser('initiator', NAME));
+    await comeBack(page);
+    await expect(page.getByRole('banner')).toContainText(NAME);
+    await late.release();
+    await expect(page.getByRole('banner')).toContainText(NAME);
   });
 });
 

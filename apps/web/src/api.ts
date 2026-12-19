@@ -49,6 +49,19 @@ export const setSessionHandlers = (next: Handlers) => {
   handlers = next;
 };
 
+/**
+ * Requests are numbered as they are sent. An answer that tells whose session it is, or that there is
+ * none, outdates everything asked before it: those answers are about an earlier moment.
+ */
+let lastAsked = 0;
+let lastOutdated = 0;
+export const nextRequest = () => ++lastAsked;
+export const isOutdated = (asked: number) => asked <= lastOutdated;
+/** Without a number: everything asked so far. */
+export const outdate = (asked = lastAsked) => {
+  lastOutdated = Math.max(lastOutdated, asked);
+};
+
 type Options = {
   body?: unknown;
   signal?: AbortSignal;
@@ -56,13 +69,15 @@ type Options = {
   userId?: string;
   /** Signing in and out: 401 is an answer here, not the end of the session. */
   anonymous?: boolean;
+  /** Its number, for a caller who needs to know it. */
+  asked?: number;
 };
 
 /** The only way to the server. Screens behind the login call it through `useApi`. */
 export async function request<T>(
   method: 'GET' | 'POST',
   path: string,
-  { body, signal, userId, anonymous = false }: Options = {},
+  { body, signal, userId, anonymous = false, asked = nextRequest() }: Options = {},
 ): Promise<{ status: number; data: T }> {
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   let status: number;
@@ -94,8 +109,13 @@ export async function request<T>(
       status,
       data !== null && typeof data === 'object' ? { ...data } : {},
     );
-    if (status === 401 && !anonymous) handlers.unauthorized(userId);
-    if (error.code === 'SESSION_CHANGED') handlers.sessionChanged(userId);
+    const over = status === 401 && !anonymous;
+    const changed = error.code === 'SESSION_CHANGED';
+    if ((over || changed) && !isOutdated(asked)) {
+      outdate(asked);
+      if (over) handlers.unauthorized(userId);
+      else handlers.sessionChanged(userId);
+    }
     throw error;
   }
   return { status, data: data as T };
