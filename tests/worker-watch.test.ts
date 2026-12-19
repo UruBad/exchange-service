@@ -96,6 +96,8 @@ describe('настоящий процесс', () => {
     const killed = Date.now();
     const { task, operation } = await exchange.create();
     await expect.poll(async () => (await shown()).queue).not.toBeNull();
+    // the sends and the runs become overdue one after the other; then the older moment stays
+    await sleep(THRESHOLD);
     const { queue, metrics } = await shown();
     expect(metrics).toBe(queue);
     expect(Math.abs(Date.parse(queue as string) - killed)).toBeLessThan(THRESHOLD + INTERVAL);
