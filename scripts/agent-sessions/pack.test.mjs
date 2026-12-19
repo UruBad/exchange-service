@@ -571,7 +571,8 @@ test('CLI: the pack stops when the computer cannot be asked, unless that is allo
     assert.match(stopped.stderr, /WARNING: no --repo-url/);
     const allowed = run('--allow-missing', source, '--repo-url', 'https://example.com/x.git');
     assert.equal(allowed.status, 0, allowed.stderr);
-    assert.ok(!/WARNING/.test(allowed.stderr));
+    assert.ok(!/no --repo-url/.test(allowed.stderr));
+    if (source === 'docker') assert.match(allowed.stderr, /knows no names of the kind "container, image or volume"/);
     assert.match(allowed.stdout, /searched +\d+ {2}account/);
     assert.ok(!CORE.some((c) => (allowed.stdout + allowed.stderr).replaceAll(s.home, '').includes(c)));
   }
