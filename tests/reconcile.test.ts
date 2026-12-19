@@ -85,6 +85,8 @@ const run = (timeoutMs?: number) =>
   );
 
 type Fields = Record<string, unknown>;
+/** 13 s on an idle computer, 100 s on one whose processors are all taken by something else. */
+const SLOW_COMPUTER_MS = 400_000;
 const sql = async (text: string, values: unknown[] = []) =>
   (await stack.appOwnerDb.query(text, values)).rows;
 const theirs = (text: string, id: string) => stack.emulatorDb.query(text, [id]);
@@ -911,7 +913,9 @@ describe('процесс worker', () => {
   });
 });
 
-test('5000 операций: запуск целиком, без долгих запросов; повторный ничего не меняет', async () => {
+test('5000 операций: запуск целиком, без долгих запросов; повторный ничего не меняет', {
+  timeout: SLOW_COMPUTER_MS,
+}, async ({ signal, onTestFinished }) => {
   const N = 5000;
   await sql(
     `WITH t AS (INSERT INTO tasks (author_id, title, object_code, instructions, idempotency_key,
@@ -935,20 +939,21 @@ test('5000 операций: запуск целиком, без долгих з
   );
   // the pool of the worker: a query of 5 s fails there
   const pool = createPool((stack.appDb.options as { connectionString: string }).connectionString);
-  const deps = { pool, client: client(), reconcile: { overdueMs: 600_000, retryMs: 10 } };
-  try {
-    for (const fixed of [N, 0]) {
-      const started = Date.now();
-      expect(await runReconciliation(deps, { actor: RECONCILER })).toMatchObject({
-        status: 'completed',
-        compared: N,
-        fixed,
-        opened: 0,
-      });
-      console.log(`${N} operations, ${fixed} of them to fix: ${Date.now() - started} ms`);
-    }
-  } finally {
+  const reconcile = { overdueMs: 600_000, retryMs: 10 };
+  let running: Promise<RunResult | null> | undefined;
+  // out of time, the run stops with the test: left alone, it would spoil the tests after it
+  onTestFinished(async () => {
+    await running?.catch(() => {});
     await pool.end();
+  });
+  for (const fixed of [N, 0]) {
+    const started = Date.now();
+    running = runReconciliation(
+      { pool, client: client(), reconcile, signal },
+      { actor: RECONCILER },
+    );
+    expect(await running).toMatchObject({ status: 'completed', compared: N, fixed, opened: 0 });
+    console.log(`${N} operations, ${fixed} of them to fix: ${Date.now() - started} ms`);
   }
 });
 
