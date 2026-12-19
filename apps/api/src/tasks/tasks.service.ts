@@ -5,7 +5,7 @@ import { withTx } from '../db/tx.js';
 import { writeAudit } from '../exchange/audit.js';
 import type { Control, Delivery, Execution } from '../exchange/lock.js';
 import { isUuid } from '../validation.js';
-import { contentHash, similarityHash } from './content.js';
+import { contentHash, similarityHash, similarityLockKey } from './content.js';
 import { initiatorStatus, RESULT_OVERDUE_SQL, STATUS_CODE_SQL } from './initiator-status.js';
 import {
   type CreateTask,
@@ -217,6 +217,11 @@ export class TasksService {
       if (original.corrected) return alreadyCorrected();
     }
     if (input.confirm_similar) return null;
+    // Of two similar tasks at the same moment the second waits here until the first is committed
+    // and then sees it. The lock comes before the insert, and nobody waits for it after an insert,
+    // so there is no circle of waiting. Keys of two numbers never meet the locks of migrations and
+    // reconciliation, which have one; two contents with the same key only wait for each other.
+    await tx.query('SELECT pg_advisory_xact_lock($1, $2)', similarityLockKey(authorId, input));
     const { rows } = await tx.query<Row>(
       `SELECT ${COLUMNS} ${FROM}
        WHERE t.author_id = $1 AND t.similarity_hash = $2

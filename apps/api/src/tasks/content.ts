@@ -20,3 +20,9 @@ export function contentHash(input: Content & { corrects_task_id?: string | null 
 export function similarityHash(input: Content): string {
   return sha256(textFields(input));
 }
+
+/** Two int4 for an advisory lock on similar tasks of one author. */
+export function similarityLockKey(authorId: string, input: Content): [number, number] {
+  const hash = Buffer.from(sha256([authorId, similarityHash(input)]), 'hex');
+  return [hash.readInt32BE(0), hash.readInt32BE(4)];
+}

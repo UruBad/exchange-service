@@ -492,6 +492,149 @@ describe('T-02: похожее задание', () => {
   });
 });
 
+describe('T-02: похожие задания в один момент', () => {
+  const GATE = 99_000_001;
+
+  /**
+   * Stops the next creation by `author` after its last insert, before it commits; those that come
+   * after `release` pass. `fail`: the stopped one then rolls back.
+   */
+  async function holdCreation(author: { id: string }, { fail = false } = {}) {
+    const gate = await stack.appOwnerDb.connect();
+    await gate.query('SELECT pg_advisory_lock($1)', [GATE]);
+    await gate.query(
+      `CREATE OR REPLACE FUNCTION hold_creation() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         IF NEW.actor_id = '${author.id}' AND NEW.after ->> 'title' = 'Осмотр узла'
+            AND NOT (NEW.after ->> 'confirm_similar')::boolean
+            AND NOT pg_try_advisory_xact_lock_shared(${GATE}) THEN
+           PERFORM pg_advisory_xact_lock_shared(${GATE});
+           IF ${fail} THEN RAISE EXCEPTION 'injected failure'; END IF;
+         END IF;
+         RETURN NEW;
+       END $$`,
+    );
+    await gate.query(
+      `CREATE OR REPLACE TRIGGER hold_creation BEFORE INSERT ON audit_log
+       FOR EACH ROW EXECUTE FUNCTION hold_creation()`,
+    );
+    let held = true;
+    const release = async () => {
+      if (held) await gate.query('SELECT pg_advisory_unlock($1)', [GATE]);
+      held = false;
+    };
+    const remove = async () => {
+      await release();
+      await gate.query('DROP TRIGGER IF EXISTS hold_creation ON audit_log');
+      gate.release();
+    };
+    return { release, remove };
+  }
+  const similar = (r: Reply) => (r.body as { tasks: Item[] }).tasks.map((t) => t.id);
+
+  test('20 запросов с разными ключами: один 201, остальные видят его в SIMILAR_EXISTS', async () => {
+    const anna = await newInitiator();
+    const replies = await Promise.all(
+      Array.from({ length: 20 }, () => anna.post('/api/tasks', draft())),
+    );
+    const [won, ...more] = replies.filter((r) => r.status === 201);
+    expect(more).toHaveLength(0);
+    const refused = replies.filter((r) => r !== won);
+    expect(refused.map((r) => r.status)).toEqual(Array(19).fill(409));
+    for (const r of refused) {
+      expect(r.body).toMatchObject({ code: 'SIMILAR_EXISTS' });
+      expect(similar(r)).toEqual([item(won as Reply).id]);
+    }
+    expect(await rowsOf(anna.id)).toEqual(ONE_OF_EACH);
+  });
+
+  test('ждёт только такое же задание того же автора без согласия', async () => {
+    const [anna, boris] = [await newInitiator(), await newInitiator()];
+    const body = draft();
+    const gate = await holdCreation(anna);
+    try {
+      const first = anna.post('/api/tasks', body);
+      await applicationIsBlocked(stack.appOwnerDb, 1);
+      const same = anna.post('/api/tasks', draft());
+      const twin = anna.post('/api/tasks', body); // the same key
+      await applicationIsBlocked(stack.appOwnerDb, 3);
+
+      const free = [
+        await boris.post('/api/tasks', draft()),
+        await anna.post('/api/tasks', draft({ title: 'Другая тема' })),
+        await anna.post('/api/tasks', draft({ confirm_similar: true })),
+      ];
+      expect(free.map((r) => r.status)).toEqual([201, 201, 201]);
+
+      await gate.release();
+      const won = await first;
+      expect(won.status).toBe(201);
+      expect((await twin).status).toBe(200);
+      expect(item(await twin).id).toBe(item(won).id);
+      expect((await same).status).toBe(409);
+      // the agreed one is a similar task too
+      expect(similar(await same).sort()).toEqual([item(won).id, item(free[2] as Reply).id].sort());
+      expect((await rowsOf(anna.id)).tasks).toBe(3);
+    } finally {
+      await gate.remove();
+    }
+  });
+
+  test('первый откатился: создаёт один из ждавших, остальные видят его', async () => {
+    const anna = await newInitiator();
+    const gate = await holdCreation(anna, { fail: true });
+    try {
+      const first = anna.post('/api/tasks', draft());
+      await applicationIsBlocked(stack.appOwnerDb, 1);
+      const waiting = Array.from({ length: 4 }, () => anna.post('/api/tasks', draft()));
+      await applicationIsBlocked(stack.appOwnerDb, 5);
+      await gate.release();
+      expect((await first).status).toBe(500);
+      const replies = await Promise.all(waiting);
+      expect(replies.map((r) => r.status).sort()).toEqual([201, 409, 409, 409]);
+      const won = item(replies.find((r) => r.status === 201) as Reply).id;
+      for (const r of replies) if (r.status === 409) expect(similar(r)).toEqual([won]);
+      expect(await rowsOf(anna.id)).toEqual(ONE_OF_EACH);
+    } finally {
+      await gate.remove();
+    }
+  });
+
+  test('один ключ с согласием и без него сразу: одно задание и один ответ', async () => {
+    const anna = await newInitiator();
+    const body = draft();
+    const replies = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        anna.post('/api/tasks', { ...body, confirm_similar: i % 2 === 0 }),
+      ),
+    );
+    expect(replies.map((r) => r.status).sort()).toEqual([...Array(19).fill(200), 201]);
+    expect(new Set(replies.map((r) => item(r).id)).size).toBe(1);
+    expect(await rowsOf(anna.id)).toEqual(ONE_OF_EACH);
+  });
+
+  test('ключи, содержание, согласие и исправления вперемешку: ни взаимной блокировки, ни 500', async () => {
+    for (let round = 0; round < 10; round++) {
+      const anna = await newInitiator();
+      const original = await create(anna, { title: 'Исходное' });
+      await setState(original, { delivery: 'rejected' });
+      const keys = [randomUUID(), randomUUID(), randomUUID()];
+      const replies = await Promise.all(
+        Array.from({ length: 36 }, (_, i) =>
+          anna.post('/api/tasks', {
+            ...draft({ idempotency_key: keys[i % 3], title: `Т-${Math.floor(i / 3) % 2}` }),
+            confirm_similar: Math.floor(i / 6) % 2 === 0,
+            ...(Math.floor(i / 12) === 0 && { corrects_task_id: original }),
+          }),
+        ),
+      );
+      const statuses = new Set(replies.map((r) => r.status));
+      expect([...statuses].filter((s) => ![200, 201, 409].includes(s))).toEqual([]);
+      expect(statuses).toContain(201);
+    }
+  });
+});
+
 describe('T-22a: исправление', () => {
   const correct = (c: Client, original: string, over: Fields = {}) =>
     c.post('/api/tasks', draft({ corrects_task_id: original, confirm_similar: true, ...over }));
