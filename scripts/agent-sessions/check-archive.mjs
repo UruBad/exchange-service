@@ -166,6 +166,10 @@ const STANDARD = /^(applications|desktop|documents|downloads|library|movies|musi
  * What is private on this computer. Nothing of it is printed or packed, only the number of names of each kind.
  * A source that cannot be read stops the check, unless `allowMissing` names it.
  */
+const EXPECTED = ['file or folder of the owner', 'container, image or volume', 'private skill', 'phrase from a description of a private skill', 'session of another project'];
+/** Kinds of private names for which the computer gave none: either there are none, or they could not be read. */
+export const emptyLookups = (counts) => EXPECTED.filter((kind) => !counts[kind]);
+
 export function machineFacts({ repo, home, user, logDirs, isPublic, ownIds = [], allowMissing = [] }) {
   const missing = [];
   const need = (source, get, otherwise) => { try { return get(); } catch { if (!allowMissing.includes(source)) missing.push(source); return otherwise; } };

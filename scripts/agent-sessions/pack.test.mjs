@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { createCleaner } from './clean.mjs';
-import { checkArchive, readTar } from './check-archive.mjs';
+import { emptyLookups, checkArchive, readTar } from './check-archive.mjs';
 import { learn } from './listing.mjs';
 import { pack } from './pack.mjs';
 
@@ -607,4 +607,12 @@ test('in a session that worked on the logs themselves only lines of this project
   rows.push(call('toolu_b', { command: 'python3 /tmp/s.py strange words' }), result(7, 'toolu_b', 'strange thing\nconst port = 3100;'));
   const { out } = whole(rows); const text = out.slice(-2).join('\n');
   assert.ok(!text.includes('strange'), text); assert.ok(text.includes('const port = 3100;'));
+});
+
+test('a lookup that found nothing is named, so that it is not taken for a clean result', () => {
+  const full = { 'file or folder of the owner': 3, 'container, image or volume': 2, 'private skill': 1, 'phrase from a description of a private skill': 9, 'session of another project': 4 };
+  assert.deepEqual(emptyLookups(full), []);
+  assert.deepEqual(emptyLookups({ ...full, 'private skill': 0 }), ['private skill']);
+  const { 'session of another project': _, ...rest } = full;
+  assert.deepEqual(emptyLookups(rest), ['session of another project']);
 });

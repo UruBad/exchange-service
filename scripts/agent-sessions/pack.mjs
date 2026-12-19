@@ -8,7 +8,7 @@ import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { checkArchive, machineFacts, readTar } from './check-archive.mjs';
+import { checkArchive, emptyLookups, machineFacts, readTar } from './check-archive.mjs';
 import { createCleaner } from './clean.mjs';
 import { buildRegistry, defaultLogDirs } from './collect.mjs';
 import { learn, ownerNames } from './listing.mjs';
@@ -251,7 +251,7 @@ ${table(['Вид', 'Замен'], Object.entries(cleaning.by_kind).map(([k, n]) 
 - Так же заменены команды, которые такие сведения ищут, и фразы, которые их пересказывают. Всё сомнительное заменено, поэтому местами потеряны и безобидные подробности, больше всего в журналах сборки и проверки этого архива.
 - Снимки экрана этого проекта оставлены: ${cleaning.screenshots.entries} записей, разных изображений ${cleaning.screenshots.distinct}.
 - Перед сохранением архив проверила вторая программа со своими правилами. Она ищет: ключи и токены известных видов, заголовки Authorization, cookie, пароли рядом со словом «пароль» или password, адреса почты, ID учётной записи и организации; пути и имена файлов домашней папки, имена контейнеров, образов и томов, переменные и текст хуков, имена и описания личных навыков, чужие сессии, посторонние программы. Текст читается и внутри JSON, base64, hex и процентной записи.
-- Чего не может гарантировать никто: имя, которого нет ни в списке, ни на компьютере в момент сборки, секрет неизвестного вида, пересказ чужих сведений другими словами. Изображения программа не читает.
+- Чего не может гарантировать никто: имя, которого нет ни в списке, ни на компьютере в момент сборки, секрет неизвестного вида, пересказ чужих сведений другими словами. Обычные слова, имена до четырёх букв и имена только из кириллицы программа пропускает, иначе она находила бы их в любом тексте. Изображения программа не читает.
 
 ## Чего нет
 
@@ -420,6 +420,7 @@ ${own.map((s) => `\`${s.id}\`, ${s.models?.join(', ') ?? NONE}:\n\n${s.commits_m
   put('README.md', cleaner.text(guide({ head, repoUrl, registry, subagents, trailers, usage, cleaning, terms: terms.length, skills }), 'README.md'));
 
   const searched = facts ?? machineFacts({ repo, home, user, logDirs, isPublic, ownIds: [...ownIds], allowMissing });
+  if (!facts) for (const kind of emptyLookups(searched.counts)) warn(`WARNING: the second check knows no names of the kind "${kind}" and could not search for them`);
   const data = tarGz(files, Number(git(repo, 'show', '-s', '--format=%ct', 'HEAD').trim()));
   const found = checkArchive(readTar(gunzipSync(data)), searched);
   if (found.length) {
