@@ -13,20 +13,21 @@ import {
 export type User = { id: string; login: string };
 export type Fields = { title: string; object_code: string; instructions: string };
 
+const HOUR = '3600000';
 /** Short limits, so that a failure reaches the operator in a second or two. */
 const WORKER_ENV = {
   SCHEDULES: 'on',
   WORKER_POLL_MS: '100',
   RETRY_BASE_MS: '200',
   MAX_ATTEMPTS: '3',
-  RECONCILE_INTERVAL_MS: '3600000', // only the runs that a test asks for
+  RECONCILE_INTERVAL_MS: HOUR, // only the runs that a test asks for
   RECONCILE_POLL_MS: '100',
   RECONCILE_RETRY_MS: '50',
   RESULT_OVERDUE_MS: '1500',
   DB_RETRY_PAUSE_MS: '200',
 };
 let worker: Proc | undefined;
-export const stopWorker = () => worker?.kill('SIGTERM');
+export const stopWorker = (signal: NodeJS.Signals = 'SIGTERM') => worker?.kill(signal);
 export async function startWorker(stack: Stack) {
   worker = await stack.spawnWorker(WORKER_ENV);
 }
@@ -40,7 +41,13 @@ export const test = base.extend<
     // biome-ignore lint/correctness/noEmptyPattern: Playwright requires the pattern
     async ({}, use) => {
       const stack = await startStack({
-        apiEnv: { WEB_DIR: resolve('apps/web/dist') },
+        // the api starts no loops; with schedules on it watches those of the worker
+        apiEnv: {
+          WEB_DIR: resolve('apps/web/dist'),
+          SCHEDULES: 'on',
+          WORKER_STALLED_MS: '2000',
+          RECONCILE_INTERVAL_MS: HOUR,
+        },
         emulatorEnv: { SCHEDULES: 'on', EXECUTION_DELAY_MS: '300', CALLBACK_RETRY_BASE_MS: '200' },
       });
       try {

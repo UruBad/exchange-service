@@ -4,13 +4,17 @@ import { type AuthUser, CurrentUser, Roles } from '../auth/decorators.js';
 import { DB_POOL } from '../db/health.js';
 import { parseDiscrepanciesQuery } from '../operator/input.js';
 import { listDiscrepancies } from '../operator/operations.js';
+import { WorkerWatch } from '../operator/worker-watch.js';
 import { parsePage } from '../tasks/input.js';
 import { listRuns, readMetrics, requestRun } from './runs.js';
 
 @Roles('operator')
 @Controller('api/operator')
 export class ReconcileController {
-  constructor(@Inject(DB_POOL) private readonly pool: Pool) {}
+  constructor(
+    @Inject(DB_POOL) private readonly pool: Pool,
+    @Inject(WorkerWatch) private readonly worker: WorkerWatch,
+  ) {}
 
   /** The worker starts it within a second or so. */
   @Post('reconciliation/runs')
@@ -36,7 +40,8 @@ export class ReconcileController {
   }
 
   @Get('metrics')
-  metrics() {
-    return readMetrics(this.pool);
+  async metrics() {
+    const metrics = await readMetrics(this.pool);
+    return { ...metrics, worker_stalled_since: await this.worker.stalledSince() };
   }
 }

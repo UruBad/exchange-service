@@ -8,6 +8,7 @@ import { usePages } from '../../usePages.js';
 import type { Operation, QueueItem } from './types.js';
 import { useCommand } from './useCommand.js';
 import { unsuccessful, useTold } from './useTold.js';
+import { WorkerStopped } from './WorkerStopped.js';
 import { signsOf } from './words.js';
 
 const LISTING = { time: (i: QueueItem) => i.since, oldestFirst: true };
@@ -32,6 +33,7 @@ export function Queue() {
   const [chosen, setChosen] = useState<ReadonlyMap<string, number>>(new Map());
 
   const items = pages.data?.items ?? [];
+  const stalledSince = pages.data?.worker_stalled_since ?? null;
   const selectable = items.filter((i) => i.group_retry);
   const selected = selectable.filter((i) => chosen.has(i.id));
   const full = selected.length >= MAX_BATCH;
@@ -113,11 +115,21 @@ export function Queue() {
     <>
       <PageTitle>Очередь проблем</PageTitle>
       {notice}
+      <WorkerStopped since={stalledSince} />
       <PagesView
         pages={pages}
         caption="Очередь проблем, старые сверху"
         columns={columns}
-        empty={<p>Проблем нет. Здесь появится всё, что требует решения оператора.</p>}
+        empty={
+          stalledSince ? (
+            <p>
+              Очередь пуста, но это не значит, что всё в порядке: пока фоновый процесс не работает,
+              новые проблемы могут сюда не попадать.
+            </p>
+          ) : (
+            <p>Проблем нет. Здесь появится всё, что требует решения оператора.</p>
+          )
+        }
         header={() =>
           selectable.length > 0 ? (
             <div className="batch">

@@ -15,6 +15,7 @@ import { type Question, ReasonDialog } from './ReasonDialog.js';
 import type { Discrepancy, Metrics, Run } from './types.js';
 import { type Reply, useCommand } from './useCommand.js';
 import { unsuccessful, useTold } from './useTold.js';
+import { WorkerStopped } from './WorkerStopped.js';
 import { DISCREPANCY, RUN } from './words.js';
 
 const RUNS = { time: (r: Run) => r.created_at, size: 5, journal: true };
@@ -64,6 +65,7 @@ function MetricsLine() {
   const last = data.last_successful_run_at;
   return (
     <>
+      <WorkerStopped since={data.worker_stalled_since} />
       <dl className="metrics">
         <div>
           <dt>Ждут отправки</dt>

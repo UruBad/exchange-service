@@ -117,4 +117,6 @@ export type Metrics = {
   queue_size: number;
   oldest_unsent_at: string | null;
   last_successful_run_at: string | null;
+  /** Since when the background process has left its work undone; null if it works. */
+  worker_stalled_since: string | null;
 };

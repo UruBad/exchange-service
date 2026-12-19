@@ -40,6 +40,8 @@ export type Config = {
   callbackSecret: string;
   delivery: DeliveryConfig;
   reconcile: ReconcileConfig;
+  /** How long work may be due before the operator is told that the worker has stopped. */
+  workerStalledMs: number;
   /** SCHEDULES=off disables every timer; tests drive the loops explicitly. */
   schedulesEnabled: boolean;
   webDir: string | null;
@@ -104,6 +106,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       overdueMs: integer('RESULT_OVERDUE_MS', 600_000),
       retryMs: integer('RECONCILE_RETRY_MS', 1_000),
     },
+    workerStalledMs: integer('WORKER_STALLED_MS', 60_000),
     schedulesEnabled: env.SCHEDULES !== 'off',
     webDir: env.WEB_DIR ?? null,
   };

@@ -1207,6 +1207,53 @@ test.describe('сверка', () => {
   });
 });
 
+test.describe('фоновый процесс остановлен', () => {
+  const warning = (page: Page) => page.getByRole('alert').filter({ hasText: 'Фоновый процесс' });
+
+  test('предупреждение в очереди и в сверке, пока он стоит; потом уходит, задание выполнено', async ({
+    page,
+    olga,
+    world,
+    stack,
+  }) => {
+    await signIn(page, olga, '/operator');
+    await expect(page.getByText('Проблем нет. Здесь появится')).toBeVisible();
+    await expect(warning(page)).toHaveCount(0);
+    await stopWorker('SIGKILL');
+    let id = '';
+    try {
+      ({ id } = await world.create('Никто не отправляет'));
+      await expect(warning(page)).toContainText('не отправляет задания и не запускает сверку с');
+      await expect(warning(page)).toContainText(/\d\d:\d\d:\d\d/);
+      await expect(warning(page)).toContainText('Сообщите администратору');
+      await expect(page.getByText('Проблем нет')).toHaveCount(0);
+      await expect(page.locator('.empty')).toContainText('не значит, что всё в порядке');
+      expect(technicalWords(await firstView(page))).toEqual([]);
+      await page.setViewportSize({ width: 375, height: 800 });
+      expect(await page.evaluate(() => document.body.scrollWidth)).toBeLessThanOrEqual(375);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.getByRole('link', { name: 'Сверка' }).click();
+      await expect(warning(page)).toContainText('Сообщите администратору');
+    } finally {
+      await startWorker(stack);
+    }
+    await expect(warning(page)).toHaveCount(0);
+    await expect.poll(async () => (await world.stored(id)).execution).toBe('succeeded');
+    await page.getByRole('link', { name: 'Очередь проблем' }).click();
+    await expect(page.getByText('Проблем нет. Здесь появится')).toBeVisible();
+  });
+
+  test('внешняя система недоступна: предупреждения нет', async ({ page, olga, world }) => {
+    await world.turnOn('unavailable');
+    const { id } = await world.create('Система лежит');
+    await signIn(page, olga, '/operator');
+    await world.needsHelp(id);
+    await expect(rowOf(page, 'Система лежит')).toBeVisible();
+    await twoRefreshes(page);
+    await expect(warning(page)).toHaveCount(0);
+  });
+});
+
 test('все операции: поиск и отборы, строка ведёт в карточку', async ({ page, olga, world }) => {
   await world.stuck('Насос не работает');
   const { id } = await world.succeeded('Покраска забора');

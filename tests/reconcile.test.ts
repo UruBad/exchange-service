@@ -1027,6 +1027,7 @@ describe('чтение', () => {
       oldest_unsent_at: null,
       oldest_unsent_age_s: null,
       last_successful_run_at: null,
+      worker_stalled_since: null, // SCHEDULES=off: nobody is expected to work
     });
     await done();
     expect(await run()).toMatchObject({ status: 'completed' });

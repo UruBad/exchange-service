@@ -2,6 +2,11 @@ import { Client, type Pool } from 'pg';
 
 // Arbitrary constant key, different from the one of the migrations.
 const LOCK_KEY = 7_265_002;
+/** Whether a live process is running a reconciliation now. */
+export const RUN_LOCK_HELD_SQL = `EXISTS (SELECT FROM pg_locks l
+  WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 0 AND l.objid = ${LOCK_KEY}
+    AND l.objsubid = 1
+    AND l.database = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database()))`;
 /**
  * A link may be lost without a word to either side. The first probe comes after 5 s of silence. The
  * holder gives up after about 15 s and the server after 20 s, so the lock is not free before the

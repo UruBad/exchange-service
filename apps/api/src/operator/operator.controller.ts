@@ -25,6 +25,7 @@ import {
 } from './input.js';
 import { getCard, getMessage, listOperations } from './operations.js';
 import { listQueue } from './queue.js';
+import { WorkerWatch } from './worker-watch.js';
 
 const missing = () => new NotFoundException({ code: 'NOT_FOUND', message: 'Запись не найдена' });
 
@@ -42,11 +43,13 @@ export class OperatorController {
   constructor(
     @Inject(DB_POOL) private readonly pool: Pool,
     @Inject(OperatorActions) private readonly actions: OperatorActions,
+    @Inject(WorkerWatch) private readonly worker: WorkerWatch,
   ) {}
 
   @Get('queue')
-  queue(@Query() query: Record<string, unknown>) {
-    return listQueue(this.pool, parseQueueQuery(query));
+  async queue(@Query() query: Record<string, unknown>) {
+    const page = await listQueue(this.pool, parseQueueQuery(query));
+    return { ...page, worker_stalled_since: await this.worker.stalledSince() };
   }
 
   @Get('operations')
