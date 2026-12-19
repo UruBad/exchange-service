@@ -7,9 +7,10 @@ import { type Client, loginAs } from './support/client.js';
 import { exchangeOf } from './support/exchange.js';
 import { type Proc, type Stack, startStack } from './support/stack.js';
 
-const THRESHOLD = 1_500;
+/** Far above the pauses of a live worker on a busy computer: up to 1.1 s were measured. */
+const THRESHOLD = 4_500;
 /** Three of them are as long as the threshold. */
-const INTERVAL = 500;
+const INTERVAL = 1_500;
 
 let stack: Stack;
 let anna: Client;
@@ -79,8 +80,8 @@ describe('настоящий процесс', () => {
   };
   const QUIET = { queue: null, metrics: null };
   const runs = async () => (await sql('SELECT 1 FROM reconciliation_runs')).length;
-  /** Everything the pages say in a time much longer than all thresholds. */
-  const watch = async (ms = 3 * THRESHOLD) => {
+  /** Everything the pages say in a time longer than all thresholds. */
+  const watch = async (ms = 2 * THRESHOLD) => {
     const seen = new Set<string>();
     for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
       seen.add(JSON.stringify(await shown()));
