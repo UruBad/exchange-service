@@ -18,7 +18,7 @@ export function readTar(buffer) {
 
 const PREFIXES = [
   ['sk-', 20], ['ghp_', 30], ['gho_', 30], ['ghu_', 30], ['ghs_', 30], ['ghr_', 30], ['github_pat_', 24], ['AKIA', 20], ['ASIA', 20], ['eyJ', 24],
-  ['xoxb-', 15], ['xoxp-', 15], ['xoxa-', 15], ['xoxs-', 15], ['glpat-', 20], ['npm_', 34], ['figd_', 24], ['hf_', 32], ['ya29.', 24],
+  ['xoxb-', 15], ['xoxp-', 15], ['xoxa-', 15], ['xoxs-', 15], ['session_01', 26], ['glpat-', 20], ['npm_', 34], ['figd_', 24], ['hf_', 32], ['ya29.', 24],
 ];
 const mixed = (s) => /[0-9]/.test(s) && /[A-Za-z]/.test(s);
 const harmlessHost = (h) => h === 'anthropic.com' || h === 'github.com' || /(^|\.)example\.(com|org|net)$/.test(h) || /\.(test|local|localhost|invalid|example)$/.test(h);

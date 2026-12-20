@@ -38,12 +38,13 @@ const SECRETS = {
   'organisation id': ORG,
   'user in a path': `/Users/${USER}/Documents/repo/src/a.ts`,
   'path of another project': `/Users/${USER}/Documents/birdwatch/plan.md`,
+  'link to the session': j('https://claude', '.ai/code/session_', '01Qw2Er3Ty4Ui5Op6As7Df8G'),
   'another project': 'birdwatch-api-1   Up 3 days',
 };
 // The part that must be gone, whatever stands around it.
 const CORE = [
   'Zz9Yy8Xx7Ww6', 'A1b2C3d4E5f6', 'Z7Y6X5W4V3U2', 'c2lnbmF0dXJlMTIz', 'MIIEowIBAAKC', 'b0JhQ2Vk', 'q7W8e9R0t1Y2', 'aXZhbjpxdWVy',
-  'f00dfacecafe', 'deadc0dedead', 'Tr0ub4dor', 'ivan.petrov', 'corp-mail', ACCOUNT, ORG, USER, 'birdwatch',
+  'f00dfacecafe', 'deadc0dedead', 'Tr0ub4dor', 'ivan.petrov', 'corp-mail', ACCOUNT, ORG, USER, 'birdwatch', '01Qw2Er3Ty4U',
 ];
 const cleaner = (extra = {}) => createCleaner({
   user: USER, home: `/Users/${USER}`, repo: `/Users/${USER}/Documents/repo`, accounts: [ACCOUNT], organisations: [ORG],

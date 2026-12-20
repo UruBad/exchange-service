@@ -8,7 +8,7 @@ const label = (kind, n) => `[УДАЛЕНО: ${kind}${n === undefined ? '' : `, 
 export const USER_LABEL = '[пользователь]';
 const KIND = {
   key: 'закрытый ключ', token: 'токен', auth: 'заголовок Authorization', cookie: 'cookie', password: 'пароль', email: 'email',
-  account: 'id учётной записи', organisation: 'id организации', user: 'имя пользователя компьютера', host: 'имя компьютера',
+  account: 'id учётной записи', link: 'ссылка на сессию', organisation: 'id организации', user: 'имя пользователя компьютера', host: 'имя компьютера',
   path: 'путь вне репозитория', foreign: 'посторонний проект', skills: 'список навыков', connectors: 'список инструментов коннекторов',
   connector: 'инструмент коннектора', instructions: 'инструкции коннекторов', hook: 'команда хука', program: 'посторонняя программа', machine: 'сведения о компьютере', listing: 'результат со сведениями о компьютере', command: 'команда со сведениями о компьютере', session: 'id чужой сессии', image: 'изображение',
 };
@@ -18,6 +18,7 @@ const NL = '(?:\\r?\\n|\\\\+n)'; // a line break, also an escaped one
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const any = (list) => list.filter(Boolean).map(esc).sort((a, b) => b.length - a.length).join('|');
 
+const SESSION_LINK = /(?:https?:(?:\\*\/){2})?(?:(?:www\.)?claude\.ai(?:\\*\/)code(?:\\*\/))?session_01[A-Za-z0-9]{16,}/g;
 const TOKENS = new RegExp(`(?<![A-Za-z0-9_-])(?:${[
   'sk-ant-[\\w-]{16,}', 'sk-(?=[\\w-]*\\d)[\\w-]{20,}', 'gh[opsur]_\\w{30,}', 'github_pat_\\w{20,}', '(?:AKIA|ASIA)[0-9A-Z]{16}',
   'eyJ[\\w-]{8,}\\.[\\w-]{6,}(?:\\.[\\w-]*)?', 'xox[abeprs]-[\\w-]{10,}', 'AIza[\\w-]{35}(?![\\w-])', 'ya29\\.[\\w-]{20,}', 'glpat-[\\w-]{16,}',
@@ -103,6 +104,7 @@ export function createCleaner({
     }
     s = s.replace(PROGRAM, (_, start) => start + mark(KIND.program));
     s = s.replace(PRIVATE_KEY, () => mark(KIND.key));
+    s = s.replace(SESSION_LINK, () => mark(KIND.link));
     s = s.replace(TOKENS, () => mark(KIND.token));
     s = s.replace(AUTH, (all, head, scheme = '', value) => {
       if (isPublic(value) || PLAIN_WORD.test(value)) return all;
