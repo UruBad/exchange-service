@@ -39,6 +39,7 @@ const SECRETS = {
   'user in a path': `/Users/${USER}/Documents/repo/src/a.ts`,
   'path of another project': `/Users/${USER}/Documents/birdwatch/plan.md`,
   'link to the session': j('https://claude', '.ai/code/session_', '01Qw2Er3Ty4Ui5Op6As7Df8G'),
+  'id of the session on the server': j('{"bridgeSessionId":"cs', 'e_01Qw2Er3Ty4Ui5Op6As7Df8G"}'),
   'another project': 'birdwatch-api-1   Up 3 days',
 };
 // The part that must be gone, whatever stands around it.

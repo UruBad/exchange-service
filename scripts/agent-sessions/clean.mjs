@@ -18,7 +18,7 @@ const NL = '(?:\\r?\\n|\\\\+n)'; // a line break, also an escaped one
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const any = (list) => list.filter(Boolean).map(esc).sort((a, b) => b.length - a.length).join('|');
 
-const SESSION_LINK = /(?:https?:(?:\\*\/){2})?(?:(?:www\.)?claude\.ai(?:\\*\/)code(?:\\*\/))?session_01[A-Za-z0-9]{16,}/g;
+const SESSION_LINK = /(?:https?:(?:\\*\/){2})?(?:(?:www\.)?claude\.ai(?:\\*\/)code(?:\\*\/))?(?:session|cse)_01[A-Za-z0-9]{16,}/g;
 const TOKENS = new RegExp(`(?<![A-Za-z0-9_-])(?:${[
   'sk-ant-[\\w-]{16,}', 'sk-(?=[\\w-]*\\d)[\\w-]{20,}', 'gh[opsur]_\\w{30,}', 'github_pat_\\w{20,}', '(?:AKIA|ASIA)[0-9A-Z]{16}',
   'eyJ[\\w-]{8,}\\.[\\w-]{6,}(?:\\.[\\w-]*)?', 'xox[abeprs]-[\\w-]{10,}', 'AIza[\\w-]{35}(?![\\w-])', 'ya29\\.[\\w-]{20,}', 'glpat-[\\w-]{16,}',

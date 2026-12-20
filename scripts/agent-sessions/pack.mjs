@@ -237,7 +237,7 @@ ${trailers.wrong_model.length ? `В ${trailers.wrong_model.length} из ${traile
 
 ${table(['Коммит', 'Сообщение', 'В подписи', 'На самом деле', 'Сессия'], trailers.wrong_model.map((c) => [`\`${c.hash}\``, c.subject, c.trailer_models.join(', '), c.real_model, `\`${c.session}\``]))}` : 'Коммитов с неверной моделью в подписи нет.'}
 ${trailers.no_model.length ? `\nБез модели в подписи: ${trailers.no_model.map(short).join(', ')}.\n` : ''}${trailers.unattributed.length ? `\nАвтор по журналам не установлен: ${trailers.unattributed.map(short).join(', ')}.\n` : ''}
-Журналы содержат прежние хеши: историю переписывали дважды, меняли адрес автора и убирали ссылки на сессию из сообщений. Соответствие — в \`docs/commit-hash-map.tsv\` репозитория.
+Журналы содержат прежние хеши: историю переписывали дважды, меняли адрес автора и убирали ссылки на сессию из сообщений. Старые хеши есть и в названиях задач субагентов. Соответствие — в \`docs/commit-hash-map.tsv\` репозитория.
 
 ## Что удалено
 
