@@ -266,6 +266,14 @@ test('commits are tied to the agent that made them, and a wrong model in a trail
   assert.ok(files.get('README.md').includes(s.wrong));
 });
 
+test('a commit rewritten twice is found in the ledger by each of its old hashes', () => {
+  const s = stage(); const first = 'a1'.repeat(20); const second = 'b2'.repeat(20);
+  s.put(join(s.repo, 'docs/commit-hash-map.tsv'), `old_hash\tnew_hash\tsubject\n${first}\t${s.wrong}\tx\n${second}\t${s.wrong}\tx\n`);
+  s.put(join(s.repo, '.superpowers/sdd/plan/progress.md'), `# Ledger\nfirst ${first.slice(0, 7)}\nsecond ${second.slice(0, 7)}\n`);
+  const [agent] = JSON.parse(open(pack(options(s)).archive).get('subagents.json')).subagents;
+  assert.deepEqual(agent.ledger_lines, [2, 3]);
+});
+
 test('the guide names the URL when it is given and says so when it is not', () => {
   const s = stage();
   assert.match(open(pack(options(s)).archive).get('README.md'), /URL репозитория: не указан/);

@@ -233,11 +233,11 @@ ${registry.sessions.filter((s) => s.kind === 'subagent' && !s.launch_tool_use_id
 
 Строка \`Session-Id\` в коммитах называет только главную сессию. Кто сделал коммит на самом деле, показывает \`subagents.md\`: связь найдена по вызовам \`git commit\` в журналах.
 
-${trailers.wrong_model.length ? `В ${trailers.wrong_model.length} из ${trailers.commits.length} коммитов в \`Co-Authored-By\` указана не та модель. История не переписывалась:
+${trailers.wrong_model.length ? `В ${trailers.wrong_model.length} из ${trailers.commits.length} коммитов в \`Co-Authored-By\` указана не та модель. Подписи не исправлены:
 
 ${table(['Коммит', 'Сообщение', 'В подписи', 'На самом деле', 'Сессия'], trailers.wrong_model.map((c) => [`\`${c.hash}\``, c.subject, c.trailer_models.join(', '), c.real_model, `\`${c.session}\``]))}` : 'Коммитов с неверной моделью в подписи нет.'}
 ${trailers.no_model.length ? `\nБез модели в подписи: ${trailers.no_model.map(short).join(', ')}.\n` : ''}${trailers.unattributed.length ? `\nАвтор по журналам не установлен: ${trailers.unattributed.map(short).join(', ')}.\n` : ''}
-Часть журналов содержит хеши до замены адреса автора; соответствие — в \`docs/commit-hash-map.tsv\` репозитория.
+Журналы содержат прежние хеши: историю переписывали дважды, меняли адрес автора и убирали ссылки на сессию из сообщений. Соответствие — в \`docs/commit-hash-map.tsv\` репозитория.
 
 ## Что удалено
 
@@ -340,11 +340,11 @@ export function pack({
   put('interventions.md', cleaner.text(readFileSync(join(repo, 'docs/interventions.md'), 'utf8'), 'interventions.md'));
   put('commit.txt', `${head}\n`);
 
-  const oldHash = new Map([...hashMap].map(([a, b]) => [b, a]));
+  const oldHashes = (hash) => [...hashMap].filter(([, now]) => now === hash).map(([old]) => old);
   const inLedger = (needles) => ledger.flatMap((l, i) => (needles.some((n) => l.includes(n)) ? [{ n: i + 1, task: /^Task (\d+)/.exec(l)?.[1] }] : []));
   const subagents = registry.sessions.filter((s) => s.kind === 'subagent').map((s) => {
     const made = commits.filter((c) => c.session === s.id);
-    const lines = inLedger([s.id, ...made.flatMap((c) => [c.hash, oldHash.get(c.hash)]).filter(Boolean).map((h) => h.slice(0, 7))]);
+    const lines = inLedger([s.id, ...made.flatMap((c) => [c.hash, ...oldHashes(c.hash)]).map((h) => h.slice(0, 7))]);
     const task = /Task (\d+)/.exec(s.task ?? '')?.[1] ?? lines.find((l) => l.task)?.task ?? null;
     return {
       id: s.id, parent_id: s.parent_id, description: s.task, task, role: roleOf(s), models: s.models, outcome: s.outcome,
